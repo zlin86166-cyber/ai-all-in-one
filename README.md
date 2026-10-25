@@ -1,6 +1,6 @@
 # AI Hub (ai-all-in-one)
 
-[公開下載站](https://ai-hub-windows-download.ai-pro-myhome.chatgpt.site) · [直接下載 Windows ZIP](https://github.com/zlin86166-cyber/ai-all-in-one/releases/download/v0.2.5/AIHub-Windows.zip) · [v0.2.5 Release](https://github.com/zlin86166-cyber/ai-all-in-one/releases/tag/v0.2.5)
+[公開下載站](https://ai-hub-windows-download.ai-pro-myhome.chatgpt.site) · [直接下載 Windows ZIP](https://github.com/zlin86166-cyber/ai-all-in-one/releases/download/v0.2.6/AIHub-Windows.zip) · [v0.2.6 Release](https://github.com/zlin86166-cyber/ai-all-in-one/releases/tag/v0.2.6)
 
 AI Hub 是一套 **Windows 本機多模型 AI Operator Console**。正式產品只以原生 Windows 桌面版發佈：下載 `AIHub-Windows.zip`、解壓後直接執行 `AIHub.exe`，專案、對話、任務、模型 metadata、研究索引與設定都保存在本機。
 
@@ -27,13 +27,15 @@ GitHub Actions 的 **Windows Build** 會上傳 `AIHub-Windows.zip` artifact；�
 
 1. 下載並解壓 `AIHub-Windows.zip` 到可寫入的本機資料夾。
 2. 直接執行 `AIHub.exe` 使用本機桌面介面；一般啟動會自動進入 Full / MaxControl，Windows 可能顯示 UAC。
-3. 要使用 Codex CLI / Gemini CLI 時，在 PowerShell 執行：
+3. 要安裝 Codex CLI / Gemini CLI，直接雙擊 `Install-AIHub.cmd`；安裝完成或失敗後視窗會保留結果。
+
+也可以在 PowerShell 手動執行：
 
 ```powershell
 .\setup.ps1
 ```
 
-`setup.ps1` 會建立 `.runtime`，必要時下載 portable Node.js，並安裝測試過的 Codex/Gemini CLI 版本；預設只建立桌面捷徑，不會自動安裝 watchdog。
+`setup.ps1` 會建立 `.runtime`，必要時下載 portable Node.js，安裝 Codex/Gemini CLI，並建立桌面捷徑；不會預設安裝 watchdog。
 
 ## 本機啟動
 

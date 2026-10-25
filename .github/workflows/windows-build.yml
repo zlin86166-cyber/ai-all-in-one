@@ -28,6 +28,7 @@ jobs:
             'AIHubPlayPublish.exe',
             'AIHubSitesAssist.exe',
             'setup.ps1',
+            'Install-AIHub.cmd',
             'start.ps1',
             'start.cmd',
             'watchdog.ps1',
