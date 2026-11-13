@@ -100,7 +100,8 @@ def _normalise_rate_limits(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def query_codex_usage(paths: AppPaths, cwd: Path, timeout: float = 18.0) -> dict[str, Any]:
+def query_codex_usage(paths: AppPaths, cwd: Path, timeout: float = 18.0,
+                      environment: dict[str, str] | None = None) -> dict[str, Any]:
     """Ask Codex's local app-server for the same rate-limit snapshot its CLI uses.
 
     This uses the user's already-installed CLI and login; it does not read or
@@ -116,7 +117,7 @@ def query_codex_usage(paths: AppPaths, cwd: Path, timeout: float = 18.0) -> dict
         process = subprocess.Popen(
             command,
             cwd=str(cwd),
-            env=_runtime_environment(paths),
+            env={**_runtime_environment(paths), **(environment or {})},
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

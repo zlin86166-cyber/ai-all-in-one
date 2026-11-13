@@ -13,16 +13,6 @@ from typing import Any, Callable, Iterable
 CLI_COMMANDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("codex", "OpenAI Codex", ("codex",)),
     ("gemini", "Gemini CLI", ("gemini",)),
-    ("claude", "Claude Code", ("claude",)),
-    ("copilot", "GitHub Copilot CLI", ("copilot",)),
-    ("cursor-agent", "Cursor Agent", ("cursor-agent",)),
-    ("opencode", "OpenCode", ("opencode",)),
-    ("aider", "Aider", ("aider",)),
-    ("qwen-code", "Qwen Code", ("qwen", "qwen-code")),
-    ("kimi", "Kimi CLI", ("kimi", "kimi-cli")),
-    ("goose", "Goose", ("goose",)),
-    ("ollama", "Ollama", ("ollama",)),
-    ("amp", "Amp", ("amp",)),
 )
 
 _EXECUTABLE_SUFFIXES = (".exe", ".cmd", ".bat", ".ps1", ".py", "")

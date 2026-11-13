@@ -37,11 +37,11 @@ class CliDiscoveryTests(unittest.TestCase):
 
             venv_scripts = root / "project" / ".venv" / "Scripts"
             venv_scripts.mkdir(parents=True)
-            (venv_scripts / "aider.exe").write_bytes(b"test stub")
+            (venv_scripts / "codex.exe").write_bytes(b"test stub")
 
             snapshot = scan_local_ai_clis(roots=[root])
 
-        self.assertEqual({item["id"] for item in snapshot["results"]}, {"gemini", "aider"})
+        self.assertEqual({item["id"] for item in snapshot["results"]}, {"gemini", "codex"})
         self.assertEqual(snapshot["directories"], 2)
 
     def test_checks_local_path_shims_and_skips_network_path_entries(self):

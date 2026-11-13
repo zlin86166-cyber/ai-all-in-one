@@ -9,6 +9,7 @@
   <link rel="icon" href="/icon.svg" type="image/svg+xml">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/accounts.css">
 </head>
 <body>
   <div class="app-shell">
@@ -62,6 +63,10 @@
           <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5M10.5 7v7M7 10.5h7"/></svg>
           <span>自動研究</span>
         </button>
+        <button class="nav-item" data-view="plugins">
+          <svg viewBox="0 0 24 24"><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>
+          <span>外掛程式</span>
+        </button>
         <button class="nav-item" data-view="integrations">
           <svg viewBox="0 0 24 24"><path d="M8 7h8M8 17h8M5 4v6M19 14v6M5 14v6M19 4v6"/><circle cx="5" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
           <span>整合與發布</span>
@@ -108,7 +113,12 @@
         </div>
         <div class="topbar-divider"></div>
         <div class="current-title" id="current-title">新對話</div>
+        <div class="quick-model-bar" id="topbar-model-switcher" aria-label="快速切換模型"></div>
         <div class="topbar-actions">
+          <button class="primary-button google-login-pill" id="topbar-google-login" title="Google 登入後系統後台自動登入 Codex CLI 與 Gemini CLI">
+            <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 10 10h-9.5v-3.8h5.5A6 6 0 1 1 12 6c1.6 0 3 .6 4.1 1.6l2.8-2.8A9.9 9.9 0 0 0 12 2Z"/></svg>
+            <span>Google 統一登入</span>
+          </button>
           <button class="soft-button" id="open-terminal">
             <svg viewBox="0 0 24 24"><path d="m5 7 4.5 5L5 17M12 17h7"/></svg>
             <span>終端機</span>
@@ -133,7 +143,9 @@
             <div class="chat-scroll" id="chat-scroll">
               <div class="empty-state" id="empty-state">
                 <div class="empty-orbit">
-                  <div class="brand-mark large"><svg viewBox="0 0 24 24"><path d="M12 2.8 14.4 9l6.2 2.4-6.2 2.4L12 20l-2.4-6.2-6.2-2.4L9.6 9 12 2.8Z"/><circle cx="18.4" cy="5.5" r="1.7"/></svg></div>
+                  <div class="brand-mark large empty-mascot-duo">
+                    <img src="/assets/cli-mascots/codex-gemini-pair-snapped.png" alt="Codex 黑貓與 Gemini 白貓" decoding="async">
+                  </div>
                 </div>
                 <h1>今天要完成什麼？</h1>
                 <p>選擇一個或多個 AI，直接對話、處理專案、修改檔案，或讓它們先規劃再合作。</p>
@@ -157,8 +169,12 @@
             </div>
 
             <div class="composer-zone">
+              <div class="quick-model-strip" id="composer-quick-models" aria-label="一鍵切換 AI 模型"></div>
               <div class="selected-files" id="selected-files"></div>
               <div class="composer">
+                <div id="mascot-stage-container" style="width: 100%; height: 48px; position: relative; overflow: hidden; pointer-events: none; margin-bottom: 2px;">
+                  <canvas id="mascot-stage-canvas" style="width: 100%; height: 48px; display: block;"></canvas>
+                </div>
                 <textarea id="prompt-input" rows="1" placeholder="交代工作，或輸入 @ 選擇檔案…" aria-label="訊息"></textarea>
                 <div class="composer-footer">
                   <div class="composer-tools">
@@ -211,7 +227,7 @@
           </div>
 
           <div class="view page-view" id="view-models" data-view-panel="models">
-            <div class="page-header"><div><span class="eyebrow">MODELS & RUNTIMES</span><h1>模型與連線</h1><p>雲端 CLI、本機 Ollama、Kimi / DeepSeek 與自訂 OpenAI-compatible 節點。</p></div><button class="primary-button" id="install-clis">安裝 CLI</button></div>
+            <div class="page-header"><div><span class="eyebrow">MODELS & RUNTIMES</span><h1>模型與連線</h1><p>雲端 CLI：Codex CLI 與 Gemini CLI 雙核心模式。</p></div><button class="primary-button" id="install-clis">安裝 CLI</button></div>
             <div class="connection-grid" id="connection-grid"></div>
             <div class="section-title"><div><h2>本機模型目錄</h2><p>依這台電腦的實際 RAM、VRAM 與磁碟空間判定。</p></div></div>
             <div class="model-grid" id="model-grid"></div>
@@ -252,6 +268,14 @@
           <div class="view page-view" id="view-integrations" data-view-panel="integrations">
             <div class="page-header"><div><span class="eyebrow">OPERATOR INTEGRATIONS</span><h1>整合、發布與資源治理</h1><p>正式後端能力直接進入 Task / Approval / Audit，不再只是獨立腳本。</p></div><button class="soft-button" id="refresh-integrations">重新整理狀態</button></div>
             <div class="integration-status-grid" id="integration-status-grid"></div>
+            <article class="panel account-manager-panel">
+              <div class="panel-heading"><div style="display:flex;align-items:center;gap:12px;"><img class="provider-mascot-icon" src="/assets/cli-mascots/codex-gemini-pair-snapped.png" alt="" style="width:42px;height:28px;" decoding="async"><div><h2>Google 統一登入（自動同步 Codex CLI 與 Gemini CLI）</h2><p>點擊 Google 登入後，系統後台會自動登入並同步 Codex CLI 與 Gemini CLI，無須手動開啟 CLI 登入。系統僅保留 Codex CLI 與 Gemini CLI。</p></div></div><button class="primary-button" id="google-unified-login">Google 一鍵登入（後台自動登入雙 CLI）</button></div>
+              <div class="account-provider-grid">
+                <section class="account-provider-card"><div class="account-provider-heading"><div style="display:flex;align-items:center;gap:10px;"><img class="provider-mascot-icon" src="/assets/cli-mascots/codex-black-cat.png" alt="Codex CLI" style="width:28px;height:28px;" decoding="async"><div><span class="eyebrow">OPENAI · AUTO-SYNC</span><h3>Codex CLI</h3></div></div><span class="status-pill" id="codex-cli-state">檢查中</span></div><div id="codex-account-list" class="cli-account-list"></div><div class="account-actions"><label>目前帳號<select id="codex-account-select"><option value="default">系統預設帳號</option></select></label><button class="soft-button" id="activate-codex-account">切換帳號</button><button class="primary-button" id="login-codex-account">Google 後台自動登入</button></div><p class="form-note">由系統後台自動完成 Codex CLI 憑證同步與背景驗證，不需手動輸入 CLI 指令。</p></section>
+                <section class="account-provider-card"><div class="account-provider-heading"><div style="display:flex;align-items:center;gap:10px;"><img class="provider-mascot-icon" src="/assets/cli-mascots/gemini-white-cat.png" alt="Gemini CLI" style="width:28px;height:28px;" decoding="async"><div><span class="eyebrow">GOOGLE · AUTO-SYNC</span><h3>Gemini CLI</h3></div></div><span class="status-pill" id="gemini-cli-state">檢查中</span></div><div id="gemini-account-list" class="cli-account-list"></div><div class="account-actions"><label>目前帳號<select id="gemini-account-select"><option value="default">系統預設帳號</option></select></label><button class="soft-button" id="activate-gemini-account">切換帳號</button><button class="primary-button" id="login-gemini-account">Google 後台自動登入</button></div><p class="form-note">由系統後台自動完成 Gemini CLI Google OAuth 同步，不需手動開啟 CLI 視窗。</p></section>
+              </div>
+              <div class="account-usage-footer"><span id="account-usage-note">Codex 顯示 CLI 回報的額度；Gemini 顯示本機憑證同步狀態。</span><button class="text-button" id="refresh-account-usage">查詢各 Codex 帳號用量</button></div>
+            </article>
             <article class="panel resource-policy-panel"><div class="panel-heading"><h2>Resource Governor</h2><span class="status-pill green">LIVE</span></div><div id="resource-policy" class="operator-policy"></div></article>
             <div class="section-grid two operator-integrations">
               <article class="panel"><div class="panel-heading"><h2>官方模型生命週期</h2><span class="status-pill">Kimi / DeepSeek ≤50B</span></div><p>同步官方 Hugging Face metadata，將 latest / largest eligible 直接合併到主模型目錄。</p><button class="primary-button wide" id="sync-official-models">同步官方模型目錄</button></article>
@@ -259,6 +283,21 @@
               <article class="panel integration-form-card"><div class="panel-heading"><h2>Google Play</h2><span class="status-pill warning">ACCOUNT APPROVAL</span></div><label>Package name<input id="play-package" placeholder="com.example.app"></label><label>APK / AAB 本機路徑<div class="input-with-button"><input id="play-artifact" placeholder="C:\build\app-release.aab"><button id="play-use-selected" type="button">用選取檔案</button></div></label><div class="form-grid"><label>Track<select id="play-track"><option>internal</option><option>alpha</option><option>beta</option><option>production</option></select></label><label>Status<select id="play-status"><option>draft</option><option>inProgress</option><option>halted</option><option>completed</option></select></label></div><label class="switch-row"><span><strong>正式 Commit</strong><small>關閉時只 upload + validate，不提交 edit。</small></span><input type="checkbox" id="play-commit"><i></i></label><button class="danger-button wide" id="publish-play">執行 Play 流程</button></article>
               <article class="panel integration-form-card"><div class="panel-heading"><h2>Google Sites</h2><span class="status-pill">BROWSER ASSISTED</span></div><label>網站標題<input id="sites-title" placeholder="專案網站"></label><label>Chrome / Edge Profile（選填）<input id="sites-profile" placeholder="Default"></label><label>Template URL（選填）<input id="sites-template" type="url" placeholder="https://sites.new"></label><p class="form-note">Modern Google Sites 沒有受支援的一般寫入 API；AI Hub 會開啟經一次性核准的帳號工作階段，不偽造不存在的 API。</p><button class="primary-button wide" id="open-sites-session">開啟 Sites 工作階段</button></article>
             </div>
+          </div>
+
+          <div class="view page-view" id="view-plugins" data-view-panel="plugins">
+            <div class="page-header">
+              <div>
+                <span class="eyebrow">PLUGIN SYSTEM & EXTENSIONS</span>
+                <h1>外掛程式擴充庫</h1>
+                <p>為 AI 載入外部外掛與客製工具，支援聯網搜尋、程式碼沙盒、檔案轉換與自訂擴充。</p>
+              </div>
+              <div style="display:flex;gap:8px;">
+                <button class="soft-button" id="open-plugins-folder">📂 開啟外掛目錄</button>
+                <button class="primary-button" id="refresh-plugins-btn">🔄 重新整理外掛</button>
+              </div>
+            </div>
+            <div class="plugin-list-grid" id="plugin-list-grid"></div>
           </div>
 
           <div class="view page-view" id="view-permissions" data-view-panel="permissions">
@@ -346,7 +385,40 @@
     <form method="dialog" class="modal-card schedule-card" id="schedule-form"><span class="eyebrow">NEW AUTOMATION</span><h2>新增全天候排程</h2><label>類型<select id="schedule-mode"><option value="improve">專案小範圍改善</option><option value="image">ComfyUI 持續繪圖</option></select></label><label>名稱<input id="schedule-name" required placeholder="每日程式品質改善"></label><label>工作內容 / 繪圖提示<textarea id="schedule-prompt" required rows="3" placeholder="檢查效能、可維護性與測試缺口，每次只完成一個小範圍改善。"></textarea></label><div class="form-grid"><label>開始時間<input type="time" id="schedule-start" value="01:00"></label><label>結束時間<input type="time" id="schedule-end" value="05:00"></label><label>每隔（分鐘）<input type="number" id="schedule-interval" value="1440" min="5" max="10080"></label><label>單次上限（分鐘）<input type="number" id="schedule-duration" value="60" min="1" max="480"></label></div><div id="schedule-provider-section"><span class="field-label">使用目前選取的 AI</span><div id="schedule-providers" class="team-provider-list compact"></div></div><div class="modal-actions"><button type="button" class="soft-button" id="cancel-schedule">取消</button><button type="submit" class="primary-button" id="save-schedule">建立排程</button></div></form>
   </dialog>
 
+  <div class="aihub-3d-stage hidden" id="aihub-3d-stage" aria-live="polite">
+    <div class="aihub-3d-card">
+      <div class="aihub-3d-orbit">
+        <div class="aihub-3d-auth-core" aria-hidden="true">
+          <i class="auth-ring auth-ring-a"></i>
+          <i class="auth-ring auth-ring-b"></i>
+          <b>AUTH</b>
+        </div>
+        <div class="aihub-3d-file-portal" aria-hidden="true">
+          <i class="file-slab file-slab-a"></i>
+          <i class="file-slab file-slab-b"></i>
+          <i class="file-slab file-slab-c"></i>
+          <b class="file-folder"></b>
+        </div>
+        <div class="aihub-3d-cube" id="stage-3d-cube">
+          <div class="cube-face cube-front">AI HUB 3D</div>
+          <div class="cube-face cube-back">CODEX · GEMINI</div>
+          <div class="cube-face cube-right">SYNC</div>
+          <div class="cube-face cube-left">3D STAGE</div>
+          <div class="cube-face cube-top">GOOGLE AUTH</div>
+          <div class="cube-face cube-bottom">AI HUB</div>
+        </div>
+      </div>
+      <div class="aihub-3d-copy">
+        <span id="aihub-3d-badge">AI HUB 3D STAGE</span>
+        <strong id="aihub-3d-title">3D 動畫轉場</strong>
+        <small id="aihub-3d-subtitle">AI Hub 工作狀態同步中…</small>
+      </div>
+      <div class="aihub-3d-mascots" id="stage-mascots" aria-hidden="true"></div>
+    </div>
+  </div>
   <div class="toast-region" id="toast-region" aria-live="polite"></div>
+  <script src="/cat_animations.js" defer></script>
   <script src="/app.js" defer></script>
+  <script src="/mascot_stage.js" defer></script>
 </body>
 </html>

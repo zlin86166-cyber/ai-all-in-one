@@ -3,15 +3,24 @@ param([switch]$NoClean)
 $ErrorActionPreference = 'Stop'
 $appRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $pythonCandidates = @(
+    (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python313\python.exe'),
+    (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python312\python.exe'),
+    (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python311\python.exe'),
+    (Join-Path $env:LOCALAPPDATA 'Programs\Python\Python310\python.exe'),
     (Get-Command python -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
     (Get-Command py -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
 ) | Where-Object { $_ -and (Test-Path -LiteralPath $_) }
 
 $pythonExecutable = $null
+$origEAP = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 foreach ($cand in $pythonCandidates) {
-    & $cand -c "import PyInstaller" 2>$null
-    if ($LASTEXITCODE -eq 0) { $pythonExecutable = $cand; break }
+    try {
+        $null = & $cand -c "import PyInstaller" 2>&1
+        if ($LASTEXITCODE -eq 0) { $pythonExecutable = $cand; break }
+    } catch { }
 }
+$ErrorActionPreference = $origEAP
 if (-not $pythonExecutable) { throw 'Python with PyInstaller was not found.' }
 
 $entry = Join-Path $appRoot 'desktop_geek.py'
@@ -36,6 +45,20 @@ function Invoke-PyInstallerBuild {
         '--workpath', (Join-Path $buildRoot $Name),
         '--specpath', $specRoot
     )
+    if ($Name -eq 'AIHub') {
+        $mascotAssets = Join-Path $appRoot 'assets\cli-mascots'
+        if (Test-Path -LiteralPath $mascotAssets) {
+            $arguments += @('--add-data', "$mascotAssets;assets/cli-mascots")
+        }
+        $windowIcon = Join-Path $appRoot 'assets\aihub-icon.ico'
+        if (Test-Path -LiteralPath $windowIcon) {
+            $arguments += @('--icon', $windowIcon)
+        }
+        $windowIconPng = Join-Path $appRoot 'assets\aihub-icon.png'
+        if (Test-Path -LiteralPath $windowIconPng) {
+            $arguments += @('--add-data', "$windowIconPng;assets")
+        }
+    }
     if ($Windowed) { $arguments += '--windowed' } else { $arguments += '--console' }
     if (-not $NoClean) { $arguments += '--clean' }
     & $pythonExecutable @arguments

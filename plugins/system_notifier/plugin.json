@@ -1,0 +1,27 @@
+{
+  "id": "system_notifier",
+  "name": "系統通知與音效外掛 (System Notifier)",
+  "version": "1.0.0",
+  "author": "AIHub Official",
+  "description": "當 AI 完成長時間複雜任務或背景編譯時，發送 Windows 系統桌面彈出通知與提示音。",
+  "icon": "🔔",
+  "type": "system",
+  "enabled": true,
+  "entry_point": "main.py",
+  "tools": [
+    {
+      "name": "notify",
+      "description": "發送 Windows 桌面通知與音效提示",
+      "parameters": {
+        "title": "string",
+        "message": "string"
+      }
+    }
+  ],
+  "tags": [
+    "系統",
+    "通知",
+    "音效",
+    "桌面"
+  ]
+}

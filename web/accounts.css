@@ -1,0 +1,78 @@
+.account-manager-panel{display:grid;gap:14px}.account-manager-panel>.panel-heading{align-items:flex-start}.account-manager-panel>.panel-heading>div p{margin:5px 0 0;color:#60736d;font-size:12px}.account-provider-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}.account-provider-card,.github-account-section{min-width:0;border:1px solid #dbe9e5;background:linear-gradient(145deg,#fff,#f7fbfa);padding:14px}.account-provider-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.account-provider-heading h3{margin:3px 0 0;font:700 15px "Cascadia Code",Consolas,monospace}.account-provider-heading .eyebrow{font-size:9px}.cli-account-list{display:grid;gap:7px;margin:12px 0;max-height:250px;overflow:auto}.cli-account-row{border:1px solid #e2ece8;background:#fff;padding:9px 10px}.cli-account-row.active{border-color:#86cdb0;box-shadow:inset 2px 0 #00a86b}.cli-account-main{display:flex;align-items:center;gap:9px;min-width:0}.cli-account-main>div{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}.cli-account-main strong{font:700 11px "Cascadia Code",Consolas,monospace;overflow-wrap:anywhere}.cli-account-main small,.account-muted{font-size:10px;color:#71837d}.account-active-tag{font:700 9px "Cascadia Code",Consolas,monospace;color:#008454}.quota-row{margin:9px 0 0 19px}.quota-row>div:first-child{display:flex;justify-content:space-between;font:10px "Cascadia Code",Consolas,monospace;color:#60736d}.quota-row strong{color:#071410}.quota-track{height:5px;background:#e8f0ed;margin-top:4px;overflow:hidden}.quota-track i{display:block;height:100%;background:linear-gradient(90deg,#007f92,#00a86b)}.account-empty{padding:11px;border:1px dashed #cadbd5;color:#71837d;font-size:11px}.account-actions{display:flex;align-items:flex-end;gap:7px;flex-wrap:wrap}.account-actions label{display:flex;flex:1 1 180px;flex-direction:column;gap:5px;color:#60736d;font-size:10px}.account-actions select{min-width:0;width:100%;min-height:36px}.account-actions button{min-height:36px}.account-provider-card .form-note,.github-account-section .form-note{margin:9px 0 0}.account-usage-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid #e0ebe7;padding-top:11px;color:#60736d;font-size:11px}.github-account-section{display:grid;gap:10px}.github-account-info{border:1px solid #e2ece8;background:#fff;padding:10px}.github-project-meta{display:grid;grid-template-columns:minmax(100px,.7fr) minmax(0,1.3fr);gap:5px 10px;font-size:11px}.github-project-meta span{color:#71837d}.github-project-meta strong{color:#071410;font:600 11px "Cascadia Code",Consolas,monospace;overflow-wrap:anywhere}.github-account-info>p{margin:8px 0 0;color:#60736d;font-size:10px;line-height:1.5}.github-actions{align-items:flex-end}.github-actions label{flex:1 1 220px}@media(max-width:900px){.account-provider-grid{grid-template-columns:1fr}}@media(max-width:620px){.account-manager-panel>.panel-heading{flex-direction:column}.account-usage-footer{align-items:flex-start;flex-direction:column}.account-actions button{flex:1}.github-actions label{flex-basis:100%}.github-project-meta{grid-template-columns:1fr}}
+
+/* 1-Click Quick Model Switcher & Google Unified Login */
+.quick-model-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:3px 6px;border-radius:10px;background:rgba(232,243,239,.82);border:1px solid #cfe2dc}
+.quick-model-strip{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:6px 10px 4px;border-bottom:1px solid #e2ece8;background:linear-gradient(90deg,rgba(240,248,245,.9),rgba(255,255,255,.9))}
+.quick-model-strip-label{font:700 10px "Cascadia Code",Consolas,monospace;color:#526962;margin-right:4px;letter-spacing:.04em}
+.quick-model-pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid #cadbd5;background:#fff;color:#1b312b;font:600 11px "Segoe UI","Microsoft JhengHei UI",sans-serif;cursor:pointer;transition:transform .16s ease,box-shadow .16s ease,border-color .16s ease,background .16s ease}
+.quick-model-pill:hover{transform:translateY(-1px);border-color:#00a86b;box-shadow:0 4px 10px rgba(0,132,84,.12)}
+.quick-model-pill.active{background:linear-gradient(135deg,#008454,#00a86b);color:#fff;border-color:#007348;box-shadow:0 4px 12px rgba(0,168,107,.24)}
+.quick-model-pill.active kbd{background:rgba(255,255,255,.22);color:#fff;border-color:rgba(255,255,255,.35)}
+.quick-model-pill.unavailable{opacity:.55;border-style:dashed}
+.quick-model-pill i{width:7px;height:7px;border-radius:50%;background:#00a86b;display:inline-block}
+.quick-model-pill.active i{background:#fff;box-shadow:0 0 6px #fff}
+.quick-model-pill kbd{font:600 9px "Cascadia Code",Consolas,monospace;padding:1px 4px;border-radius:4px;background:#eef5f2;color:#526962;border:1px solid #d5e4df}
+.quick-model-mascots{display:inline-flex;align-items:center;padding-left:2px;flex:none}
+.quick-model-mascots img{display:block;width:23px;height:23px;object-fit:contain;image-rendering:pixelated;filter:drop-shadow(0 1px 2px rgba(9,22,18,.28))}
+.quick-model-mascots img+img{margin-left:-5px}
+.provider-mascot-icon{display:block;width:22px;height:22px;object-fit:contain;image-rendering:pixelated;filter:drop-shadow(0 1px 2px rgba(9,22,18,.28))}
+.empty-mascot-duo img{display:block;width:54px;height:54px;object-fit:contain;image-rendering:pixelated;filter:drop-shadow(0 4px 10px rgba(0,168,107,.28))}
+.google-login-pill{display:inline-flex;align-items:center;gap:6px;border-color:#2b6cb0!important;background:linear-gradient(135deg,#fff,#f0f7ff)!important;color:#1a365d!important;font-weight:700!important}
+.google-login-pill:hover{border-color:#1a4971!important;box-shadow:0 4px 12px rgba(43,108,176,.18)}
+.google-unified-banner{display:flex;align-items:center;justify-content:space-between;gap:14px;padding:14px 16px;border:1px solid #bae6fd;background:linear-gradient(135deg,#f0f9ff,#ecfdf5);border-radius:10px}
+.google-unified-banner strong{display:block;font-size:13px;color:#071410}
+.google-unified-banner p{margin:4px 0 0;font-size:11px;color:#4a635d}
+
+/* 3D Stage Overlay for Google Login, Open File, and Model Switch */
+.aihub-3d-stage{position:fixed;inset:0;z-index:9999;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at center,rgba(7,20,16,.48),rgba(7,20,16,.78));backdrop-filter:blur(6px);perspective:1200px;opacity:1;transition:opacity .28s ease}
+.aihub-3d-stage.hidden{display:none;opacity:0;pointer-events:none}
+.aihub-3d-card{position:relative;width:min(460px,90vw);padding:28px 26px 22px;border-radius:18px;background:linear-gradient(145deg,rgba(12,28,24,.96),rgba(18,45,38,.94));border:1px solid rgba(101,217,231,.48);box-shadow:0 26px 70px rgba(0,0,0,.55),0 0 40px rgba(0,168,107,.28);color:#ecfdf5;text-align:center;transform-style:preserve-3d;animation:aihub3dCardIn .55s cubic-bezier(.16,1,.3,1) forwards}
+.aihub-3d-orbit{position:relative;width:112px;height:112px;margin:0 auto 18px;transform-style:preserve-3d;animation:aihub3dFloat 2.4s ease-in-out infinite}
+.aihub-3d-cube{position:absolute;inset:24px;transform-style:preserve-3d;animation:aihub3dSpin 2.6s linear infinite}
+.aihub-3d-auth-core,.aihub-3d-file-portal{display:none;position:absolute;inset:0;transform-style:preserve-3d}
+.aihub-3d-stage[data-action="login"] .aihub-3d-cube,.aihub-3d-stage[data-action="open_file"] .aihub-3d-cube{display:none}
+.aihub-3d-stage[data-action="switch_model"] .aihub-3d-cube{display:block}
+.aihub-3d-stage[data-action="login"] .aihub-3d-auth-core,.aihub-3d-stage[data-action="open_file"] .aihub-3d-file-portal{display:block}
+.aihub-3d-auth-core{width:112px;height:112px;margin:auto;animation:aihub3dFloat 2.4s ease-in-out infinite}
+.auth-ring{position:absolute;inset:18px;border:2px solid #63b3ed;border-radius:50%;box-shadow:0 0 15px rgba(99,179,237,.5);transform:rotateX(66deg)}
+.auth-ring-a{animation:aihubAuthOrbitA 2.2s linear infinite}
+.auth-ring-b{inset:27px;border-color:#4fd1a5;transform:rotateY(66deg);animation:aihubAuthOrbitB 1.7s linear infinite}
+.aihub-3d-auth-core>b{position:absolute;left:40px;top:44px;color:#e6fffa;font:700 9px "Cascadia Code",Consolas,monospace;letter-spacing:.1em}
+.aihub-3d-file-portal{width:112px;height:112px;margin:auto;perspective:500px;animation:aihub3dFloat 2.4s ease-in-out infinite}
+.file-slab{position:absolute;left:35px;top:27px;width:42px;height:52px;border:1.5px solid #65d9e7;background:linear-gradient(145deg,rgba(101,217,231,.22),rgba(12,28,24,.62));transform-origin:bottom center;box-shadow:0 0 12px rgba(101,217,231,.24)}
+.file-slab-a{animation:aihubFileFan 1.8s ease-in-out infinite}
+.file-slab-b{animation:aihubFileFan 1.8s ease-in-out -.18s infinite;border-color:#fbd38d}
+.file-slab-c{animation:aihubFileFan 1.8s ease-in-out -.36s infinite;border-color:#a7f3d0}
+.file-folder{position:absolute;left:23px;top:57px;width:67px;height:30px;border:2px solid #fbd38d;border-radius:3px 3px 7px 7px;background:linear-gradient(135deg,rgba(237,137,54,.4),rgba(101,217,231,.16));transform:rotateX(12deg);box-shadow:0 8px 15px rgba(0,0,0,.3)}
+.file-folder:before{content:"";position:absolute;left:3px;top:-9px;width:24px;height:8px;border:2px solid #fbd38d;border-bottom:0;border-radius:4px 4px 0 0;background:rgba(237,137,54,.24)}
+.cube-face{position:absolute;width:64px;height:64px;border:1.5px solid rgba(101,217,231,.85);background:linear-gradient(135deg,rgba(0,168,107,.28),rgba(101,217,231,.18));display:flex;align-items:center;justify-content:center;font:700 11px "Cascadia Code",Consolas,monospace;color:#e6fffa;box-shadow:inset 0 0 14px rgba(101,217,231,.35)}
+.cube-front{transform:translateZ(32px)}
+.cube-back{transform:rotateY(180deg) translateZ(32px)}
+.cube-right{transform:rotateY(90deg) translateZ(32px)}
+.cube-left{transform:rotateY(-90deg) translateZ(32px)}
+.cube-top{transform:rotateX(90deg) translateZ(32px)}
+.cube-bottom{transform:rotateX(-90deg) translateZ(32px)}
+.aihub-3d-stage[data-action="login"] .cube-face{border-color:#63b3ed;background:linear-gradient(135deg,rgba(49,130,206,.35),rgba(0,168,107,.28))}
+.aihub-3d-stage[data-action="open_file"] .cube-face{border-color:#fbd38d;background:linear-gradient(135deg,rgba(237,137,54,.34),rgba(101,217,231,.24))}
+.aihub-3d-stage[data-action="switch_model"] .cube-face{border-color:#b79cff;background:linear-gradient(135deg,rgba(159,122,234,.35),rgba(101,217,231,.25))}
+.aihub-3d-copy{transform:translateZ(26px)}
+.aihub-3d-copy span{display:inline-block;font:700 10px "Cascadia Code",Consolas,monospace;letter-spacing:.14em;color:#65d9e7;padding:3px 9px;border-radius:999px;background:rgba(101,217,231,.12);border:1px solid rgba(101,217,231,.3)}
+.aihub-3d-copy strong{display:block;margin:10px 0 6px;font-size:18px;color:#fff}
+.aihub-3d-copy small{display:block;font-size:12px;color:#a7f3d0;line-height:1.5}
+.aihub-3d-stage .aihub-3d-copy{transform:translateZ(26px)}
+.aihub-3d-copy>span{display:inline-block;font:700 10px "Cascadia Code",Consolas,monospace;letter-spacing:.14em;color:#65d9e7;padding:3px 9px;border-radius:999px;background:rgba(101,217,231,.12);border:1px solid rgba(101,217,231,.3)}
+.aihub-3d-mascots{display:flex;justify-content:center;gap:18px;min-height:0;margin-top:0;overflow:hidden;transition:min-height .2s ease,margin-top .2s ease}
+.aihub-3d-mascots.has-mascots{min-height:70px;margin-top:10px}
+.stage-mascot{width:64px;height:64px;object-fit:contain;image-rendering:pixelated;filter:drop-shadow(0 5px 8px rgba(0,0,0,.32));animation:aihub3dMascotHop .58s cubic-bezier(.2,.8,.3,1) both}
+.stage-mascot+ .stage-mascot{animation-delay:.08s}
+.aihub-3d-stage[data-action="login"] .stage-mascot{filter:drop-shadow(0 0 10px rgba(99,179,237,.75))}
+.aihub-3d-stage[data-action="open_file"] .stage-mascot{filter:drop-shadow(0 0 10px rgba(251,211,141,.72))}
+.aihub-3d-stage[data-action="switch_model"] .stage-mascot{filter:drop-shadow(0 0 10px rgba(183,156,255,.68))}
+@keyframes aihub3dMascotHop{0%{opacity:0;transform:translateY(14px) scale(.72)}70%{opacity:1;transform:translateY(-5px) scale(1.06)}100%{opacity:1;transform:translateY(0) scale(1)}}
+@media(prefers-reduced-motion:reduce){.aihub-3d-card,.aihub-3d-orbit,.aihub-3d-cube,.aihub-3d-auth-core,.auth-ring,.aihub-3d-file-portal,.file-slab,.stage-mascot{animation:none!important}.aihub-3d-stage,.aihub-3d-mascots{transition:none!important}}
+@keyframes aihub3dSpin{0%{transform:rotateX(-22deg) rotateY(0deg) rotateZ(0deg)}50%{transform:rotateX(22deg) rotateY(180deg) rotateZ(12deg)}100%{transform:rotateX(-22deg) rotateY(360deg) rotateZ(0deg)}}
+@keyframes aihub3dFloat{0%,100%{transform:translateY(0) translateZ(18px)}50%{transform:translateY(-8px) translateZ(34px)}}
+@keyframes aihubAuthOrbitA{0%{transform:rotateX(66deg) rotateY(-18deg) rotateZ(0deg)}100%{transform:rotateX(66deg) rotateY(-18deg) rotateZ(360deg)}}
+@keyframes aihubAuthOrbitB{0%{transform:rotateY(66deg) rotateX(22deg) rotateZ(360deg)}100%{transform:rotateY(66deg) rotateX(22deg) rotateZ(0deg)}}
+@keyframes aihubFileFan{0%,100%{transform:translateZ(0) rotateY(-8deg)}50%{transform:translateZ(22px) rotateY(13deg)}}
+@keyframes aihub3dCardIn{0%{opacity:0;transform:rotateX(28deg) rotateY(-18deg) translateZ(-120px) scale(.86)}100%{opacity:1;transform:rotateX(0deg) rotateY(0deg) translateZ(0) scale(1)}}

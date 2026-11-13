@@ -246,6 +246,45 @@ class ProviderAndModelTests(unittest.TestCase):
             self.assertFalse(result["ready"])
             self.assertTrue(any("RAM" in blocker or "CUDA" in blocker for blocker in result["blockers"]))
 
+    def test_live_activity_board_shares_peer_state_and_files(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = AIHubApplication(root)
+            try:
+                app.update_live_presence(
+                    {
+                        "agent_id": "antigravity",
+                        "label": "Antigravity IDE Agent",
+                        "status": "running",
+                        "stage": "實作共享狀態板",
+                        "detail": "正在同步 .aihub-live.json 與資料庫",
+                        "progress": 85,
+                        "active_files": ["ai_hub/live_board.py"],
+                    }
+                )
+                task = app.database.create_task(
+                    "codex", "Codex 回覆", "檢查視覺資產", None, app.default_project["id"], 60, None
+                )
+                app.database.update_task(task["id"], status="running", stage="分析候選圖片", progress=40)
+                app.tasks._sync_live_board(task["id"], root, ["work/image-first/brief.md"], "正在評分 c01-c10")
+
+                peer_for_codex = app.live_board.format_peer_context(
+                    exclude_task_id=task["id"], project_path=root
+                )
+                self.assertIn("Antigravity IDE Agent", peer_for_codex)
+                self.assertIn("實作共享狀態板", peer_for_codex)
+                self.assertNotIn("分析候選圖片", peer_for_codex)
+
+                peer_for_antigravity = app.live_board.format_peer_context(
+                    exclude_agent_id="antigravity", project_path=root
+                )
+                self.assertIn("Codex 回覆", peer_for_antigravity)
+                self.assertIn("分析候選圖片", peer_for_antigravity)
+                self.assertTrue((root / ".aihub-live.json").is_file())
+                self.assertTrue((root / "data" / "ai-live-board.json").is_file())
+            finally:
+                app.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

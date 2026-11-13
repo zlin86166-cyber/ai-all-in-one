@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from .db import Database, utcnow
+from .live_board import LiveActivityBoard
 from .providers import ProviderContext, ProviderRegistry, ProviderResult
 from .workspace_guard import ScopedWorkspaceGuard
 
@@ -16,13 +17,22 @@ def future_iso(seconds: int) -> str:
 
 
 class TaskManager:
-    def __init__(self, database: Database, providers: ProviderRegistry):
+    def __init__(self, database: Database, providers: ProviderRegistry, live_board: LiveActivityBoard | None = None):
+        self.live_board = live_board
         self.database = database
         self.providers = providers
         self._cancel_events: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._lock = threading.RLock()
         self._recovery_done = False
+        self.cli_profile_resolver = lambda: {}
+
+    def current_cli_profile_homes(self) -> dict[str, str]:
+        try:
+            values = self.cli_profile_resolver()
+        except Exception:
+            return {}
+        return dict(values) if isinstance(values, dict) else {}
 
     def launch(self, provider_id: str, title: str, prompt: str, project: dict[str, Any],
                conversation_id: str | None, permission_mode: str, predicted_seconds: int,
@@ -31,6 +41,7 @@ class TaskManager:
                publish_message: bool = True) -> dict[str, Any]:
         selected_files = selected_files or []
         meta = dict(metadata or {})
+        meta.setdefault("cli_profile_homes", self.current_cli_profile_homes())
         attempt = int(meta.get("attempt") or 1)
         meta.setdefault("recoverable", provider_id not in {"comfyui-image"})
         meta["attempt"] = attempt
@@ -44,17 +55,19 @@ class TaskManager:
         task = self.database.create_task(provider_id, title, prompt, conversation_id, project.get("id"),
                                          predicted_seconds, future_iso(predicted_seconds),
                                          parent_task_id=parent_task_id, metadata=meta)
+        self._sync_live_board(task["id"], project.get("path"), selected_files, "等待執行")
         self._spawn(task["id"], provider_id, prompt, project, conversation_id, permission_mode,
-                    predicted_seconds, selected_files, web_access, publish_message)
+                    predicted_seconds, selected_files, web_access, publish_message, meta)
         return task
 
     def _spawn(self, task_id: str, provider_id: str, prompt: str, project: dict[str, Any],
                conversation_id: str | None, permission_mode: str, predicted_seconds: int,
-               selected_files: list[str], web_access: bool, publish_message: bool) -> None:
+               selected_files: list[str], web_access: bool, publish_message: bool,
+               metadata: dict[str, Any] | None = None) -> None:
         cancel = threading.Event()
         thread = threading.Thread(target=self._worker,
             args=(task_id, provider_id, prompt, project, conversation_id, permission_mode,
-                  predicted_seconds, selected_files, web_access, publish_message),
+                  predicted_seconds, selected_files, web_access, publish_message, metadata or {}),
             name=f"ai-task-{task_id}", daemon=True)
         with self._lock:
             self._cancel_events[task_id] = cancel
@@ -106,7 +119,8 @@ class TaskManager:
             project = self.database.get_project(str(resume.get("project_id") or ""))
             if not project or not Path(project["path"]).is_dir():
                 continue
-            new_meta = {"retry_of": old["id"], "attempt": attempt, "recovered_after_crash": True}
+            new_meta = {"retry_of": old["id"], "attempt": attempt, "recovered_after_crash": True,
+                        "cli_profile_homes": metadata.get("cli_profile_homes", {})}
             recovered.append(self.launch(
                 str(resume["provider_id"]), str(resume["title"]), str(resume["prompt"]), project,
                 resume.get("conversation_id"), str(resume.get("permission_mode") or "workspace"),
@@ -121,9 +135,46 @@ class TaskManager:
         messages = self.database.list_messages(conversation_id)
         return messages[:-1] if messages and messages[-1].get("role") == "user" else messages
 
+    def _sync_live_board(self, task_id: str, project_path: str | Path | None = None,
+                         selected_files: list[str] | None = None, detail: str | None = None) -> None:
+        if not self.live_board:
+            return
+        try:
+            task = self.database.get_task(task_id)
+            if task:
+                label = None
+                try:
+                    label = self.providers.get(str(task.get("provider_id") or "")).label
+                except Exception:
+                    pass
+                self.live_board.record_task_state(
+                    task,
+                    provider_label=label,
+                    detail=detail,
+                    project_path=project_path,
+                    selected_files=selected_files,
+                )
+        except Exception:
+            pass
+
+    def _peer_metadata(self, task_id: str, project_path: str | Path | None, base: dict[str, Any]) -> dict[str, Any]:
+        meta = dict(base)
+        if self.live_board:
+            try:
+                resolved = Path(project_path).resolve() if project_path else self.live_board.root_dir
+                meta["peer_activity"] = self.live_board.format_peer_context(
+                    exclude_task_id=task_id, project_path=resolved
+                )
+                meta["live_board_file"] = str(self.live_board.board_file)
+                meta["project_live_board_file"] = str(resolved / ".aihub-live.json")
+            except Exception:
+                pass
+        return meta
+
     def _worker(self, task_id: str, provider_id: str, prompt: str, project: dict[str, Any],
                 conversation_id: str | None, permission_mode: str, predicted_seconds: int,
-                selected_files: list[str], web_access: bool, publish_message: bool) -> None:
+                selected_files: list[str], web_access: bool, publish_message: bool,
+                metadata: dict[str, Any]) -> None:
         started = time.monotonic()
         self.database.update_task(task_id, status="running", stage="準備上下文", progress=0, started_at=utcnow())
         self.database.add_task_event(task_id, "工作已開始", progress=None)
@@ -137,6 +188,7 @@ class TaskManager:
             self.database.update_task(task_id, **values)
             if level != "debug" or message:
                 self.database.add_task_event(task_id, message, level=level, progress=progress)
+                self._sync_live_board(task_id, project.get("path"), selected_files, message)
 
         try:
             provider = self.providers.get(provider_id)
@@ -144,7 +196,8 @@ class TaskManager:
                 guard = ScopedWorkspaceGuard(Path(project["path"]), selected_files)
             context = ProviderContext(prompt=prompt, project_path=Path(project["path"]),
                 permission_mode=permission_mode, selected_files=selected_files,
-                history=self._conversation_history(conversation_id), web_access=web_access)
+                history=self._conversation_history(conversation_id), web_access=web_access,
+                metadata=self._peer_metadata(task_id, project.get("path"), {"cli_profile_homes": metadata.get("cli_profile_homes", {})}))
             result = provider.run(context, emit, cancel)
             if guard:
                 guard.enforce()
@@ -177,6 +230,7 @@ class TaskManager:
             with self._lock:
                 self._cancel_events.pop(task_id, None)
                 self._threads.pop(task_id, None)
+            self._sync_live_board(task_id, project.get("path"), selected_files)
 
     @staticmethod
     def _workload(prompt: str) -> str:
@@ -194,6 +248,7 @@ class TaskManager:
         cancel = self._cancel_events.get(parent_task_id, threading.Event())
         started = time.monotonic()
         self.database.update_task(task_id, status="running", stage="執行中", progress=0, started_at=utcnow())
+        self._sync_live_board(task_id, project.get("path"), selected_files, title)
         guard: ScopedWorkspaceGuard | None = None
 
         def emit(stage: str, message: str, progress: float | None, level: str) -> None:
@@ -202,14 +257,19 @@ class TaskManager:
                 values["progress"] = max(0, min(99, progress))
             self.database.update_task(task_id, **values)
             self.database.add_task_event(task_id, message, level, progress)
+            self._sync_live_board(task_id, project.get("path"), selected_files, message)
 
         try:
             provider = self.providers.get(provider_id)
             if selected_files and permission_mode != "observe" and getattr(provider, "kind", "") in {"cli", "system"}:
                 guard = ScopedWorkspaceGuard(Path(project["path"]), selected_files)
+            parent = self.database.get_task(parent_task_id) or {}
+            parent_metadata = parent.get("metadata") if isinstance(parent.get("metadata"), dict) else {}
+            cli_profile_homes = parent_metadata.get("cli_profile_homes") or self.current_cli_profile_homes()
             result = provider.run(ProviderContext(prompt=prompt, project_path=Path(project["path"]),
                 permission_mode=permission_mode, selected_files=selected_files,
-                history=self._conversation_history(conversation_id), web_access=web_access), emit, cancel)
+                history=self._conversation_history(conversation_id), web_access=web_access,
+                metadata=self._peer_metadata(task_id, project.get("path"), {"cli_profile_homes": cli_profile_homes})), emit, cancel)
             if guard:
                 guard.enforce()
             duration = time.monotonic() - started
@@ -226,6 +286,7 @@ class TaskManager:
         finally:
             if guard:
                 guard.close()
+            self._sync_live_board(task_id, project.get("path"), selected_files)
 
     def register_parent(self, task_id: str, cancel: threading.Event, thread: threading.Thread) -> None:
         with self._lock:

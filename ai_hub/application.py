@@ -15,8 +15,10 @@ from pathlib import Path
 from typing import Any
 
 from .config import APP_VERSION, AppPaths, Settings
+from .accounts import AccountManager
 from .crawler import ResearchCrawler
 from .db import Database
+from .live_board import LiveActivityBoard
 from .evaluator import FeasibilityEvaluator
 from .hardware_v2 import HardwareMonitor
 from .images import ImageGenerationManager
@@ -40,6 +42,7 @@ from .security import (
 from .task_manager_v2 import TaskManager
 from .integrations import IntegrationManager
 from .maintenance import DataMaintenance
+from .plugins import PluginManager
 
 def _is_windows_admin() -> bool:
     if os.name != "nt":
@@ -65,9 +68,12 @@ class AIHubApplication:
         # Full access is process-local: another diagnostic process cannot revoke or inherit it.
         self._full_access_unlocked_until: datetime | None = None
         self.database = Database(self.paths.database)
+        self.accounts = AccountManager(self.paths)
         self.hardware = HardwareMonitor(self.paths.root)
         self.providers = ProviderRegistry(self.paths, self.settings)
-        self.tasks = TaskManager(self.database, self.providers)
+        self.live_board = LiveActivityBoard(self.database, self.paths.data, self.paths.root)
+        self.tasks = TaskManager(self.database, self.providers, self.live_board)
+        self.tasks.cli_profile_resolver = self.accounts.active_profile_homes
         self.evaluator = FeasibilityEvaluator(self.database)
         self.orchestrator = CollaborationOrchestrator(
             self.database,
@@ -79,6 +85,8 @@ class AIHubApplication:
             self.paths, self.settings, self.database, self.tasks
         )
         self.integrations = IntegrationManager(self.paths, self.database, self.tasks)
+        self.plugins = PluginManager(self.paths.root, self.paths.data, self.database, self.tasks)
+        self.plugins.load_plugins()
         self.maintenance = DataMaintenance(self.database, self.paths.data)
         self._recovery_done = False
         self.crawler = ResearchCrawler(self.database, self.settings)
@@ -110,6 +118,7 @@ class AIHubApplication:
                 )
                 if self.settings.get('maintenance_enabled', True):
                     self.maintenance.maybe_run()
+                self.live_board.sync_board_files(self.default_project.get("path"))
             except Exception as error:
                 self.database.audit("performance.update_failed", "system", {"error": str(error)})
 
@@ -157,7 +166,128 @@ class AIHubApplication:
             "research": self.database.list_research_documents(),
             "integrations": self.integrations.status(),
             "resource_policy": self.hardware.resource_policy(int(self.settings.get("max_parallel_agents", 3))),
+            "live_board": self.live_board_snapshot(),
         }
+
+    def live_board_snapshot(self, project_id: str | None = None) -> dict[str, Any]:
+        project = self.get_project(project_id) if project_id else self.default_project
+        return self.live_board.sync_board_files(project.get("path") if project else self.paths.root)
+
+    def update_live_presence(self, payload: dict[str, Any]) -> dict[str, Any]:
+        project = self.get_project(payload.get("project_id")) if payload.get("project_id") else self.default_project
+        active_files = payload.get("active_files")
+        return self.live_board.update_presence(
+            str(payload.get("agent_id") or ""),
+            label=str(payload["label"]) if payload.get("label") else None,
+            kind=str(payload.get("kind") or "external_ai"),
+            status=str(payload.get("status") or "running"),
+            stage=str(payload.get("stage") or ""),
+            detail=str(payload.get("detail") or ""),
+            progress=float(payload["progress"]) if isinstance(payload.get("progress"), (int, float)) else None,
+            project_path=project.get("path") if project else self.paths.root,
+            active_files=[str(x) for x in active_files] if isinstance(active_files, list) else None,
+            metadata=payload.get("metadata") if isinstance(payload.get("metadata"), dict) else None,
+        )
+
+    def account_status(self, project_id: str | None = None, include_usage: bool = False) -> dict[str, Any]:
+        project = self.get_project(project_id) if project_id else None
+        return self.accounts.status(
+            project_id=project.get("id") if project else None,
+            project_path=project.get("path") if project else None,
+            include_usage=include_usage,
+        )
+
+    def start_cli_account_login(self, payload: dict[str, Any]) -> dict[str, Any]:
+        result = self.accounts.start_cli_login(
+            str(payload.get("provider") or ""), str(payload.get("label") or "")
+        )
+        self.database.audit("account.cli_login_started", result["profile_id"], {
+            "provider": result["provider"], "label": result["label"],
+        })
+        return result
+
+    def start_google_unified_login(self, payload: dict[str, Any] | str | None = None) -> dict[str, Any]:
+        if isinstance(payload, str):
+            label = payload.strip() or "Google 統一登入"
+        else:
+            label = str((payload or {}).get("label") or "Google 統一登入")
+        result = self.accounts.start_google_unified_login(label)
+        self.database.audit("account.unified_login_unavailable", "google_unified", {
+            "label": result.get("label"),
+            "providers": ["codex", "gemini"],
+        })
+        return result
+
+    def trigger_3d_animation(
+        self,
+        action: str | dict[str, Any],
+        detail: str = "",
+        metadata: dict[str, Any] | None = None,
+        project_id: str | None = None,
+    ) -> dict[str, Any]:
+        if isinstance(action, dict):
+            payload = action
+            action = str(payload.get("action") or "interaction")
+            detail = str(payload.get("detail") or detail)
+            metadata = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else metadata
+            project_id = str(payload["project_id"]) if payload.get("project_id") else project_id
+        project = self.get_project(project_id) if project_id else self.default_project
+        clean_action = str(action or "interaction").strip()[:60]
+        return self.live_board.update_presence(
+            "ui:3d-stage",
+            label="3D Stage & Spline Bridge (Codex 3D)",
+            kind="3d_animation",
+            status="running",
+            stage=f"3D 動畫觸發：{clean_action}",
+            detail=detail or f"執行 {clean_action} 3D 轉場動畫",
+            progress=100.0,
+            project_path=project.get("path") if project else self.paths.root,
+            metadata={"action": clean_action, **(metadata or {})},
+        )
+
+    def activate_cli_account(self, payload: dict[str, Any]) -> dict[str, Any]:
+        result = self.accounts.activate(
+            str(payload.get("provider") or ""), str(payload.get("profile_id") or "")
+        )
+        self.providers.invalidate()
+        self.database.audit("account.cli_profile_activated", result["active_profile_id"], {
+            "provider": result["provider"],
+        })
+        return result
+
+    def start_github_login(self) -> dict[str, Any]:
+        result = self.accounts.start_github_login()
+        self.database.audit("account.github_login_started", "github")
+        return result
+
+    def activate_github_account(self, payload: dict[str, Any]) -> dict[str, Any]:
+        result = self.accounts.activate_github_account(str(payload.get("login") or ""))
+        self.database.audit("account.github_activated", result["active_login"])
+        return result
+
+    def activate_project_github_account(self, payload: dict[str, Any]) -> dict[str, Any]:
+        project = self.get_project(str(payload.get("project_id") or ""))
+        result = self.accounts.activate_project_github_account(project["id"], project["path"])
+        if result.get("active_login"):
+            self.database.audit("project.github_account_activated", project["id"], {
+                "login": result["active_login"], "repo": result.get("repo"),
+            })
+        return result
+
+    def start_github_install(self) -> dict[str, Any]:
+        result = self.accounts.start_github_install()
+        self.database.audit("account.github_cli_install_started", "github")
+        return result
+
+    def bind_project_github_account(self, payload: dict[str, Any]) -> dict[str, Any]:
+        project = self.get_project(str(payload.get("project_id") or ""))
+        result = self.accounts.bind_github_project(
+            project["id"], project["path"], str(payload.get("login") or "")
+        )
+        self.database.audit("project.github_account_bound", project["id"], {
+            "login": result["login"], "repo": result["repo"],
+        })
+        return result
 
     def public_settings(self) -> dict[str, Any]:
         settings = self.settings.all()
@@ -711,7 +841,9 @@ class AIHubApplication:
             raise ValueError("預覽上限為 2 MB。")
         raw = target.read_bytes()
         if b"\x00" in raw[:4096]:
+            self.trigger_3d_animation("open_file", f"開啟二進位檔案：{target.name}", {"file": str(target)}, project_id=project_id)
             return {"path": str(target), "binary": True, "size": len(raw), "content": ""}
+        self.trigger_3d_animation("open_file", f"開啟檔案預覽：{target.name}", {"file": str(target)}, project_id=project_id)
         return {
             "path": str(target),
             "binary": False,

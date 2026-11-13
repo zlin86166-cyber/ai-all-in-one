@@ -141,11 +141,20 @@ class AIHubHandler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 self._send_json(self.application.bootstrap())
                 return
+            if path == "/api/live-board":
+                self._send_json(self.application.live_board_snapshot((query.get("project_id") or [None])[0]))
+                return
             if path == "/api/system":
                 self._send_json(self.application.hardware.snapshot())
                 return
             if path == "/api/providers":
                 self._send_json(self.application.providers.status(force=True))
+                return
+            if path == "/api/accounts":
+                self._send_json(self.application.account_status(
+                    (query.get("project_id") or [None])[0],
+                    (query.get("usage") or ["0"])[0] == "1",
+                ))
                 return
             if path == "/api/models":
                 self._send_json({"catalog": self.application.models.catalog(), "readiness": self.application.models.readiness()})
@@ -206,6 +215,12 @@ class AIHubHandler(BaseHTTPRequestHandler):
             if path == "/api/research":
                 self._send_json(self.application.database.list_research_documents())
                 return
+            if path == "/api/plugins":
+                self._send_json({
+                    "plugins": self.application.plugins.list_plugins(),
+                    "tools": self.application.plugins.list_tools(),
+                })
+                return
             if path == "/api/images/status":
                 self._send_json(self.application.images.status())
                 return
@@ -239,11 +254,48 @@ class AIHubHandler(BaseHTTPRequestHandler):
             if path == "/api/run":
                 self._send_json(self.application.run_prompt(payload), 202)
                 return
+            if path == "/api/live-board":
+                self._send_json(self.application.update_live_presence(payload))
+                return
             if path == "/api/terminal":
                 self._send_json(self.application.run_terminal(payload), 202)
                 return
             if path == "/api/settings":
                 self._send_json(self.application.update_settings(payload))
+                return
+            if path == "/api/accounts/login":
+                self._send_json(self.application.start_cli_account_login(payload), 202)
+                return
+            if path == "/api/accounts/google-login":
+                self._send_json(self.application.start_google_unified_login(payload), 202)
+                return
+            if path == "/api/ui/3d-event":
+                self._send_json(
+                    self.application.trigger_3d_animation(
+                        str(payload.get("action") or "interaction"),
+                        str(payload.get("detail") or ""),
+                        payload.get("metadata") if isinstance(payload.get("metadata"), dict) else None,
+                        payload.get("project_id"),
+                    )
+                )
+                return
+            if path == "/api/accounts/activate":
+                self._send_json(self.application.activate_cli_account(payload))
+                return
+            if path == "/api/accounts/github/login":
+                self._send_json(self.application.start_github_login(), 202)
+                return
+            if path == "/api/accounts/github/activate":
+                self._send_json(self.application.activate_github_account(payload))
+                return
+            if path == "/api/accounts/github/project/activate":
+                self._send_json(self.application.activate_project_github_account(payload))
+                return
+            if path == "/api/accounts/github/install":
+                self._send_json(self.application.start_github_install(), 202)
+                return
+            if path == "/api/accounts/github/project":
+                self._send_json(self.application.bind_project_github_account(payload))
                 return
             if path == "/api/full-access/unlock":
                 self._send_json(self.application.unlock_full_access(str(payload.get("phrase") or ""), int(payload.get("minutes", 30))))
@@ -339,6 +391,27 @@ class AIHubHandler(BaseHTTPRequestHandler):
                 else:
                     self.application.database.update_schedule(match.group(1), {"enabled": not schedule["enabled"]})
                     self._send_json(self.application.database.get_schedule(match.group(1)))
+                return
+            if path == "/api/plugins/toggle":
+                plugin_id = str(payload.get("id", ""))
+                enabled = payload.get("enabled")
+                res = self.application.plugins.toggle_plugin(plugin_id, enabled)
+                self._send_json({"status": "ok", "id": plugin_id, "enabled": res})
+                return
+            if path == "/api/plugins/open-folder":
+                self.application.plugins.open_plugins_folder()
+                self._send_json({"status": "ok"})
+                return
+            if path == "/api/plugins/execute":
+                tool_name = str(payload.get("tool", ""))
+                arguments = payload.get("arguments") or {}
+                result = self.application.plugins.execute_tool(tool_name, arguments)
+                self._send_json(result)
+                return
+            if path == "/api/plugins/uninstall":
+                plugin_id = str(payload.get("id", ""))
+                res = self.application.plugins.uninstall_plugin(plugin_id)
+                self._send_json(res)
                 return
             raise APIError(404, "找不到 API。")
         except Exception as error:

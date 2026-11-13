@@ -1,0 +1,27 @@
+{
+  "id": "python_sandbox",
+  "name": "Python 程式碼沙盒 (Code Runner)",
+  "version": "1.0.1",
+  "author": "AIHub Official",
+  "description": "提供隔離的 Python 程式碼即時執行環境，支援資料分析、運算與腳本測試。",
+  "icon": "🐍",
+  "type": "tool",
+  "enabled": true,
+  "entry_point": "main.py",
+  "tools": [
+    {
+      "name": "run_python",
+      "description": "在獨立沙盒子行程中執行 Python 程式碼並回傳標準輸出與結果",
+      "parameters": {
+        "code": "string",
+        "timeout_sec": "integer"
+      }
+    }
+  ],
+  "tags": [
+    "程式開發",
+    "沙盒",
+    "計算",
+    "Python"
+  ]
+}

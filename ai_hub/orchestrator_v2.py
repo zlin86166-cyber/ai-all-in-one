@@ -24,13 +24,15 @@ class CollaborationOrchestrator:
     def launch(self, goal: str, provider_ids: list[str], project: dict[str, Any], conversation_id: str,
                permission_mode: str, feasibility: dict[str, Any], web_access: bool, peer_review: bool,
                selected_files: list[str] | None = None, resume_state: dict[str, Any] | None = None,
-               retry_of: str | None = None) -> dict[str, Any]:
+               retry_of: str | None = None,
+               cli_profile_homes: dict[str, str] | None = None) -> dict[str, Any]:
         selected_files = selected_files or []
         predicted = max(60, int(feasibility.get("estimated_seconds", 120) * 1.8))
         meta = {"provider_ids": provider_ids, "feasibility": feasibility, "goal": goal,
                 "permission_mode": permission_mode, "web_access": web_access,
                 "peer_review": peer_review, "selected_files": selected_files,
-                "checkpoint": resume_state or {}, "retry_of": retry_of, "recoverable": True}
+                "checkpoint": resume_state or {}, "retry_of": retry_of, "recoverable": True,
+                "cli_profile_homes": cli_profile_homes or self.tasks.current_cli_profile_homes()}
         parent = self.database.create_task("collaboration", "AI 協作任務", goal, conversation_id,
             project.get("id"), predicted, future_iso(predicted), metadata=meta)
         cancel = threading.Event()
@@ -68,7 +70,8 @@ class CollaborationOrchestrator:
             recovered.append(self.launch(str(meta.get("goal") or old.get("prompt") or ""), list(meta["provider_ids"]),
                 project, str(old.get("conversation_id") or ""), str(meta.get("permission_mode") or "workspace"),
                 dict(meta.get("feasibility") or {}), bool(meta.get("web_access", True)), bool(meta.get("peer_review", True)),
-                list(meta.get("selected_files") or []), dict(meta.get("checkpoint") or {}), retry_of=old["id"]))
+                list(meta.get("selected_files") or []), dict(meta.get("checkpoint") or {}), retry_of=old["id"],
+                cli_profile_homes=dict(meta.get("cli_profile_homes") or {})))
         return recovered
 
     def _checkpoint(self, parent_id: str, base: dict[str, Any], plan: dict[str, Any], completed: dict[str, Any], reviews: list[dict[str, Any]]) -> None:
@@ -82,8 +85,12 @@ class CollaborationOrchestrator:
         base_meta = {"provider_ids": provider_ids, "feasibility": feasibility, "goal": goal,
                      "permission_mode": permission_mode, "web_access": web_access,
                      "peer_review": peer_review, "selected_files": selected_files, "recoverable": True}
+        original = self.database.get_task(parent_id) or {}
+        original_meta = original.get("metadata") if isinstance(original.get("metadata"), dict) else {}
+        base_meta["cli_profile_homes"] = original_meta.get("cli_profile_homes") or self.tasks.current_cli_profile_homes()
         self.database.update_task(parent_id, status="running", stage="由主協調 AI 排定工作", progress=2, started_at=utcnow())
         self.database.add_task_event(parent_id, "協作模式已啟動；只使用使用者選取的 AI。", progress=2)
+        self.tasks._sync_live_board(parent_id, project.get("path"), selected_files, "協作模式已啟動")
         try:
             if not provider_ids:
                 raise ValueError("未選取任何 AI。")
@@ -113,11 +120,11 @@ class CollaborationOrchestrator:
                 if len(batch) == 1:
                     item = batch[0]
                     outcomes[item["id"]] = self._run_step(parent_id, goal, item, completed, project,
-                        conversation_id, permission_mode, web_access, selected_files)
+                        conversation_id, permission_mode, web_access, selected_files, batch)
                 else:
                     with ThreadPoolExecutor(max_workers=len(batch), thread_name_prefix="ai-collab") as executor:
                         futures = {executor.submit(self._run_step, parent_id, goal, item, completed, project,
-                            conversation_id, permission_mode, web_access, selected_files): item for item in batch}
+                            conversation_id, permission_mode, web_access, selected_files, batch): item for item in batch}
                         for future in as_completed(futures):
                             outcomes[futures[future]["id"]] = future.result()
                 completed.update(outcomes)
@@ -126,6 +133,7 @@ class CollaborationOrchestrator:
                 self._checkpoint(parent_id, base_meta, plan, completed, reviews)
                 progress = 12 + round(len([k for k in completed if k in {s['id'] for s in plan['steps']}]) / total * 66)
                 self.database.update_task(parent_id, stage=f"已完成 {min(total, len(completed))}/{total} 個步驟", progress=min(progress, 78))
+                self.tasks._sync_live_board(parent_id, project.get("path"), selected_files)
 
             if peer_review and len(provider_ids) > 1:
                 reviewer_id = provider_ids[1]
@@ -176,15 +184,21 @@ class CollaborationOrchestrator:
                                           metadata={"task_id": parent_id, "error": True})
             self.database.add_metric("collaboration", "large", int(feasibility.get("estimated_seconds", 120)), duration, False)
         finally:
+            self.tasks._sync_live_board(parent_id, project.get("path"), selected_files)
             self.tasks.unregister_parent(parent_id)
 
     def _run_step(self, parent_id: str, goal: str, item: dict[str, Any], completed: dict[str, Any],
                   project: dict[str, Any], conversation_id: str, permission_mode: str,
-                  web_access: bool, selected_files: list[str]) -> dict[str, Any]:
+                  web_access: bool, selected_files: list[str], batch: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         deps = "\n\n".join(f"前置步驟 {key}：\n{completed[key]['result'][-5000:]}" for key in item["depends_on"] if key in completed)
+        siblings = [s for s in (batch or []) if s.get("id") != item.get("id")]
+        sibling_note = (
+            "\n\n同批次正在同時執行的其他 AI 步驟：\n"
+            + "\n".join(f"- [{s['provider_id']}] {s['title']} ({s['mode']})：{s['instruction'][:200]}" for s in siblings)
+        ) if siblings else ""
         prompt = (f"你是協作流程中的執行 AI。\n整體目標：{goal}\n\n你的工作：{item['instruction']}\n"
                   f"模式：{item['mode']}\n驗收條件：{json.dumps(item['acceptance'], ensure_ascii=False)}\n"
-                  "只在目前授權範圍完成工作；完成後必須執行可行的驗證並提供證據。" + (f"\n\n{deps}" if deps else ""))
+                  "只在目前授權範圍完成工作；完成後必須執行可行的驗證並提供證據。" + sibling_note + (f"\n\n{deps}" if deps else ""))
         task, result = self.tasks.run_inline(item["provider_id"], item["title"], prompt, project, conversation_id,
             permission_mode, 90, parent_id, web_access=web_access and item["mode"] in {"analysis","research"},
             selected_files=selected_files)

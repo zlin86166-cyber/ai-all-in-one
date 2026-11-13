@@ -1,0 +1,34 @@
+{
+  "id": "file_tools",
+  "name": "檔案批次工具與轉換器 (File Tools)",
+  "version": "1.1.0",
+  "author": "AIHub Official",
+  "description": "快速轉換 Markdown、JSON、CSV 與純文字檔，統計字數及生成格式化報表。",
+  "icon": "📄",
+  "type": "tool",
+  "enabled": true,
+  "entry_point": "main.py",
+  "tools": [
+    {
+      "name": "count_words",
+      "description": "計算文字檔的行數、單字數與字元數",
+      "parameters": {
+        "file_path": "string"
+      }
+    },
+    {
+      "name": "json_to_csv",
+      "description": "將 JSON 陣列檔案快速轉換為 CSV 格式",
+      "parameters": {
+        "json_path": "string",
+        "csv_path": "string"
+      }
+    }
+  ],
+  "tags": [
+    "檔案",
+    "轉換",
+    "格式",
+    "文字處理"
+  ]
+}

@@ -35,6 +35,7 @@ const state = {
   approvalRetry: null,
   imageStatus: null,
   modelSyncTaskId: null,
+  accounts: null,
 };
 
 async function api(path, options = {}) {
@@ -125,6 +126,20 @@ function providerInitial(provider) {
   if (id === "comfyui-image") return "IMG";
   if (id.startsWith("ollama:")) return "LLM";
   return "AI";
+}
+
+function providerBadgeContent(provider) {
+  const id = provider?.id || "";
+  if (id === "codex") {
+    return `<img class="provider-mascot-icon" src="/assets/cli-mascots/codex-black-cat.png" alt="Codex" decoding="async">`;
+  }
+  if (id === "gemini") {
+    return `<img class="provider-mascot-icon" src="/assets/cli-mascots/gemini-white-cat.png" alt="Gemini" decoding="async">`;
+  }
+  if (id === "collaboration") {
+    return `<img class="provider-mascot-icon" src="/assets/cli-mascots/codex-gemini-pair-snapped.png" alt="Dual AI" decoding="async">`;
+  }
+  return escapeHtml(providerInitial(provider));
 }
 
 function findProvider(id) {
@@ -229,10 +244,10 @@ function chooseValidProjectAndChat() {
 }
 
 function chooseValidProviders() {
-  const available = state.data.providers.filter((item) => item.available && item.id !== "ollama:empty");
+  const available = state.data.providers.filter((item) => item.available && ["codex", "gemini"].includes(item.id));
   state.selectedProviders = state.selectedProviders.filter((id) => available.some((item) => item.id === id));
   if (!state.selectedProviders.length && available.length) {
-    const preferred = available.find((item) => item.id === "codex") || available.find((item) => item.kind === "local") || available[0];
+    const preferred = available.find((item) => item.id === "codex") || available[0];
     state.selectedProviders = [preferred.id];
   }
   localStorage.setItem("aihub.providers", JSON.stringify(state.selectedProviders));
@@ -415,11 +430,23 @@ function renderConversation() {
     const taskId = message.metadata?.task_id;
     const feedbackHtml = taskId && !message.metadata?.error ? `<div class="message-feedback"><span>這次完成你的要求嗎？</span><button data-task-feedback="${escapeHtml(taskId)}" data-success="true">完成</button><button data-task-feedback="${escapeHtml(taskId)}" data-success="false">未完成</button></div>` : "";
     if (isUser) {
-      return `<article class="message user" data-message-id="${escapeHtml(message.id)}"><div class="message-content">${markdown(message.content)}${files.length ? `<div class="message-files">${files.map((file) => `<span class="message-file">${escapeHtml(file.split(/[\\/]/).pop())}</span>`).join("")}</div>` : ""}</div></article>`;
+      return `<article class="message user" data-message-id="${escapeHtml(message.id)}">
+        <div class="message-meta-line">
+          <span class="read-status">已讀</span>
+          <span class="message-time">${formatTime(message.created_at)}</span>
+        </div>
+        <div class="message-content">${markdown(message.content)}${files.length ? `<div class="message-files">${files.map((file) => `<span class="message-file">${escapeHtml(file.split(/[\\/]/).pop())}</span>`).join("")}</div>` : ""}</div>
+      </article>`;
     }
     return `<article class="message assistant" data-message-id="${escapeHtml(message.id)}">
-      <div class="message-avatar ${providerClass(provider)}">${escapeHtml(providerInitial(provider))}</div>
-      <div class="message-body"><div class="message-meta"><strong>${escapeHtml(provider.label)}</strong><span>${formatTime(message.created_at)}</span></div><div class="message-content">${markdown(message.content)}${imageHtml}${feedbackHtml}</div></div>
+      <div class="message-avatar ${providerClass(provider)}">${providerBadgeContent(provider)}</div>
+      <div class="message-body">
+        <div class="message-meta"><strong>${escapeHtml(provider.label)}</strong></div>
+        <div class="message-bubble-row">
+          <div class="message-content">${markdown(message.content)}${imageHtml}${feedbackHtml}</div>
+          <span class="message-time">${formatTime(message.created_at)}</span>
+        </div>
+      </div>
     </article>`;
   }).join("");
   $$('[data-task-feedback]', messages).forEach((button) => button.addEventListener("click", () => submitTaskFeedback(button)));
@@ -450,9 +477,10 @@ function renderLiveTasks() {
   const container = $("#live-tasks");
   const active = state.tasks.filter((task) => ["queued", "running", "cancelling"].includes(task.status));
   container.innerHTML = active.map((task) => {
+    const provider = findProvider(task.provider_id);
     const progress = taskDisplayProgress(task);
     return `<button class="live-task-card" data-task-id="${escapeHtml(task.id)}" style="display:block;width:calc(100% - 41px);text-align:left;cursor:pointer">
-      <div class="live-task-head"><i class="task-spinner"></i><strong>${escapeHtml(task.title)}</strong><span>${escapeHtml(task.stage)} · ${progressLabel(progress)}</span></div>
+      <div class="live-task-head"><i class="task-spinner"></i><span class="provider-logo ${providerClass(provider)}" style="width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;">${providerBadgeContent(provider)}</span><strong>${escapeHtml(task.title)}</strong><span>${escapeHtml(task.stage)} · ${progressLabel(progress)}</span></div>
       <div class="thin-progress"><i style="width:${progress ?? 0}%"></i></div>
     </button>`;
   }).join("");
@@ -461,12 +489,12 @@ function renderLiveTasks() {
 
 function renderProviderMenu() {
   const menu = $("#provider-menu");
-  const providers = state.data.providers || [];
+  const providers = (state.data.providers || []).filter((item) => ["codex", "gemini"].includes(item.id));
   menu.innerHTML = providers.map((provider) => {
     const selected = state.selectedProviders.includes(provider.id);
     const klass = providerClass(provider);
     return `<button class="provider-option ${selected ? "selected" : ""} ${provider.available ? "" : "unavailable"}" data-provider-id="${escapeHtml(provider.id)}" ${provider.available ? "" : "aria-disabled=\"true\""}>
-      <span class="provider-logo ${klass}">${escapeHtml(providerInitial(provider))}</span>
+      <span class="provider-logo ${klass}">${providerBadgeContent(provider)}</span>
       <span class="provider-option-copy"><strong>${escapeHtml(provider.label)}</strong><small>${escapeHtml(provider.detail)}</small></span>
       <span class="provider-check"><svg viewBox="0 0 24 24"><path d="m6 12 4 4 8-8"/></svg></span>
     </button>`;
@@ -474,9 +502,13 @@ function renderProviderMenu() {
   $$(".provider-option", menu).forEach((button) => button.addEventListener("click", () => {
     const provider = findProvider(button.dataset.providerId);
     if (!provider.available) {
+      menu.classList.add("hidden");
+      if (["codex", "gemini"].includes(provider.id)) {
+        startGoogleUnifiedLogin();
+        return;
+      }
       toast(`${provider.label} 尚未就緒`, "error");
       switchView("models");
-      menu.classList.add("hidden");
       return;
     }
     const id = provider.id;
@@ -493,6 +525,8 @@ function renderProviderMenu() {
     renderProviderMenu();
     renderSelectedProviders();
     renderTeam();
+    const activeLabels = state.selectedProviders.map((item) => findProvider(item)?.label || item).join(" + ");
+    trigger3DAnimation("switch_model", `已切換至 ${activeLabels}`, "3D 模型矩陣與路由已即時更新", { providers: state.selectedProviders });
   }));
 }
 
@@ -501,9 +535,129 @@ function renderSelectedProviders() {
   $("#provider-dots").innerHTML = selected.slice(0, 4).map((provider) => `<i class="provider-dot ${providerClass(provider)}"></i>`).join("");
   $("#provider-picker-label").textContent = selected.length === 1 ? selected[0].label : `${selected.length} 個 AI`;
   $("#selected-agents").innerHTML = selected.length ? selected.map((provider) => `
-    <div class="selected-agent"><span class="provider-logo ${providerClass(provider)}">${escapeHtml(providerInitial(provider))}</span><span class="selected-agent-copy"><strong>${escapeHtml(provider.label)}</strong><small>${escapeHtml(provider.kind === "local" ? "本機模型" : provider.kind === "cli" ? "CLI 已連線" : "API 連線")}</small></span><i class="online-dot"></i></div>`).join("") : `<div class="run-empty">尚未選取 AI</div>`;
+    <div class="selected-agent"><span class="provider-logo ${providerClass(provider)}">${providerBadgeContent(provider)}</span><span class="selected-agent-copy"><strong>${escapeHtml(provider.label)}</strong><small>${escapeHtml(provider.kind === "local" ? "本機模型" : provider.kind === "cli" ? "CLI 已連線" : "API 連線")}</small></span><i class="online-dot"></i></div>`).join("") : `<div class="run-empty">尚未選取 AI</div>`;
   const ready = (state.data.providers || []).filter((item) => item.available).length;
   $("#sidebar-status").textContent = `${ready} 個 AI 可用`;
+  renderQuickModelSwitchers();
+}
+
+let stage3DTimer = null;
+function trigger3DAnimation(action, title, subtitle = "", metadata = {}) {
+  const stage = $("#aihub-3d-stage");
+  if (stage) {
+    stage.dataset.action = action;
+    const badge = $("#aihub-3d-badge");
+    const titleEl = $("#aihub-3d-title");
+    const subEl = $("#aihub-3d-subtitle");
+    const mascotRow = $("#stage-mascots");
+    const badges = {
+      login: "3D GOOGLE UNIFIED AUTH",
+      open_file: "3D WORKSPACE FILE PORTAL",
+      switch_model: "3D MODEL MATRIX SWITCH",
+    };
+    const mascotSources = {
+      codex: { src: "/assets/cli-mascots/codex-black-cat.png", label: "Codex CLI" },
+      gemini: { src: "/assets/cli-mascots/gemini-white-cat.png", label: "Gemini CLI" },
+    };
+    let selectedMascots = action === "login"
+      ? ["codex", "gemini"]
+      : ["switch_model", "open_file"].includes(action) && Array.isArray(metadata.providers)
+        ? metadata.providers
+        : [];
+    selectedMascots = [...new Set(selectedMascots)].filter((provider) => mascotSources[provider]);
+    if (["switch_model", "open_file"].includes(action) && !selectedMascots.length) {
+      selectedMascots = ["codex", "gemini"];
+    }
+    if (mascotRow) {
+      mascotRow.innerHTML = selectedMascots
+        .map((provider) => `<img class="stage-mascot stage-mascot-${provider}" src="${mascotSources[provider].src}" alt="" title="${mascotSources[provider].label}" decoding="async">`)
+        .join("");
+      mascotRow.classList.toggle("has-mascots", Boolean(mascotRow.childElementCount));
+    }
+    if (badge) badge.textContent = badges[action] || "3D SCENE TRANSITION";
+    if (titleEl) titleEl.textContent = title || "AI Hub 3D 動畫";
+    if (subEl) subEl.textContent = subtitle || "AI Hub 工作狀態同步中";
+    stage.classList.remove("hidden");
+    if (stage3DTimer) clearTimeout(stage3DTimer);
+    stage3DTimer = setTimeout(() => stage.classList.add("hidden"), 1150);
+  }
+  try {
+    window.postMessage({ type: "aihub:3d-event", action, title, subtitle, metadata }, "*");
+  } catch (_) { /* ignore */ }
+  api("/api/ui/3d-event", {
+    method: "POST",
+    body: { action, detail: `${title} · ${subtitle}`.trim(), project_id: state.projectId, metadata },
+  }).catch(() => {});
+}
+
+function renderQuickModelSwitchers() {
+  const providers = state.data?.providers || [];
+  const codex = providers.find((item) => item.id === "codex");
+  const gemini = providers.find((item) => item.id === "gemini");
+  const localModels = providers.filter((item) => item.kind === "local" && item.available && item.id !== "ollama:empty").slice(0, 2);
+  const isDual = state.selectedProviders.includes("codex") && state.selectedProviders.includes("gemini") && state.selectedProviders.length === 2;
+  const isSingle = (id) => state.selectedProviders.length === 1 && state.selectedProviders[0] === id;
+
+  const presets = [
+    { key: "codex", label: "Codex CLI", shortcut: "Alt+1", active: isSingle("codex"), available: codex?.available ?? true, mascots: ["codex"] },
+    { key: "gemini", label: "Gemini CLI", shortcut: "Alt+2", active: isSingle("gemini"), available: gemini?.available ?? true, mascots: ["gemini"] },
+    { key: "dual", label: "⚡ Codex + Gemini 雙 AI", shortcut: "Alt+3", active: isDual, available: Boolean(codex?.available || gemini?.available || true), mascots: ["codex", "gemini"] },
+  ];
+
+  const mascotFiles = {
+    codex: "codex-black-cat.png",
+    gemini: "gemini-white-cat.png",
+  };
+  const buttonsHtml = presets.map((preset) => `
+    <button type="button" class="quick-model-pill ${preset.active ? "active" : ""} ${preset.available ? "" : "unavailable"}" data-quick-model="${escapeHtml(preset.key)}" title="一鍵切換至 ${escapeHtml(preset.label)} (${preset.shortcut})">
+      ${preset.mascots?.length
+        ? `<span class="quick-model-mascots" aria-hidden="true">${preset.mascots.map((provider) => `<img src="/assets/cli-mascots/${mascotFiles[provider]}" alt="" decoding="async">`).join("")}</span>`
+        : "<i></i>"}
+      <span>${escapeHtml(preset.label)}</span>
+      <kbd>${escapeHtml(preset.shortcut)}</kbd>
+    </button>
+  `).join("");
+
+  const topbarBar = $("#topbar-model-switcher");
+  if (topbarBar) {
+    topbarBar.innerHTML = buttonsHtml;
+    $$("[data-quick-model]", topbarBar).forEach((btn) =>
+      btn.addEventListener("click", () => quickSwitchModel(btn.dataset.quickModel))
+    );
+  }
+  const composerStrip = $("#composer-quick-models");
+  if (composerStrip) {
+    composerStrip.innerHTML = `<span class="quick-model-strip-label">一鍵切換模型</span>${buttonsHtml}`;
+    $$("[data-quick-model]", composerStrip).forEach((btn) =>
+      btn.addEventListener("click", () => quickSwitchModel(btn.dataset.quickModel))
+    );
+  }
+}
+
+function quickSwitchModel(target) {
+  const providers = state.data?.providers || [];
+  let next = [];
+  let label = "";
+  if (target === "dual") {
+    const both = ["codex", "gemini"].filter((id) => providers.some((p) => p.id === id && p.available));
+    next = both.length ? both : ["codex", "gemini"];
+    label = "Codex CLI + Gemini CLI 雙 AI 協作";
+    $("#collaboration-toggle")?.setAttribute("aria-pressed", "true");
+  } else {
+    next = [target];
+    const found = findProvider(target);
+    label = found?.label || target;
+    if (next.length === 1) {
+      $("#collaboration-toggle")?.setAttribute("aria-pressed", "false");
+    }
+  }
+  state.selectedProviders = next;
+  localStorage.setItem("aihub.providers", JSON.stringify(state.selectedProviders));
+  renderProviderMenu();
+  renderSelectedProviders();
+  renderTeam();
+  trigger3DAnimation("switch_model", `已切換至 ${label}`, "3D 模型矩陣與路由已即時更新", { providers: next });
+  toast(`已切換模型：${label}`);
 }
 
 function renderSystem() {
@@ -548,8 +702,15 @@ function renderCurrentRun() {
   $("#run-detail").classList.toggle("hidden", !task);
   $("#run-status").textContent = task ? task.status === "queued" ? "排隊中" : "執行中" : "待命";
   if (task) {
+    const provider = findProvider(task.provider_id);
     const progress = taskDisplayProgress(task);
-    $("#run-title").textContent = `${task.title} · ${task.stage}`;
+    const titleEl = $("#run-title");
+    if (titleEl) {
+      titleEl.style.display = "flex";
+      titleEl.style.alignItems = "center";
+      titleEl.style.gap = "6px";
+      titleEl.innerHTML = `${providerBadgeContent(provider)}<span>${escapeHtml(task.title)} · ${escapeHtml(task.stage)}</span>`;
+    }
     $("#run-progress").style.width = `${progress ?? 0}%`;
     $("#run-eta").textContent = durationLabel(taskRemaining(task));
     $("#run-end").textContent = formatTime(task.predicted_end_at);
@@ -568,7 +729,7 @@ function renderTeam() {
   $("#team-flow").innerHTML = labels.map((item, index) => `<div class="flow-step"><span class="flow-number">${index + 1}</span><strong>${item[0]}</strong><small>${item[1]}</small></div>`).join("");
   const providers = state.selectedProviders.map(findProvider);
   const html = providers.length ? providers.map((provider, index) => `
-    <div class="team-provider"><span class="provider-logo ${providerClass(provider)}">${escapeHtml(providerInitial(provider))}</span><div><strong>${escapeHtml(provider.label)}</strong><small>${index === 0 ? "主協調與最後彙整" : "執行與交叉監看"}</small></div></div>`).join("") : `<div class="empty-list">尚未選取 AI</div>`;
+    <div class="team-provider"><span class="provider-logo ${providerClass(provider)}">${providerBadgeContent(provider)}</span><div><strong>${escapeHtml(provider.label)}</strong><small>${index === 0 ? "主協調與最後彙整" : "執行與交叉監看"}</small></div></div>`).join("") : `<div class="empty-list">尚未選取 AI</div>`;
   $("#team-provider-list").innerHTML = html;
   $("#schedule-providers").innerHTML = html;
 }
@@ -599,7 +760,7 @@ function renderTasks() {
     const progress = taskDisplayProgress(task);
     const remaining = taskRemaining(task);
     return `<article class="task-row" data-task-id="${escapeHtml(task.id)}">
-      <div class="task-primary"><span class="provider-logo ${providerClass(provider)}">${escapeHtml(providerInitial(provider))}</span><div><strong>${escapeHtml(task.title)}</strong><small>${escapeHtml(provider.label)} · ${formatRelative(task.created_at)}</small></div></div>
+      <div class="task-primary"><span class="provider-logo ${providerClass(provider)}">${providerBadgeContent(provider)}</span><div><strong>${escapeHtml(task.title)}</strong><small>${escapeHtml(provider.label)} · ${formatRelative(task.created_at)}</small></div></div>
       <div class="task-stage"><span>${escapeHtml(task.stage)}</span><small>${escapeHtml(task.status)}</small></div>
       <div class="task-progress-cell"><div class="thin-progress"><i style="width:${progress ?? 0}%"></i></div><strong>${progressLabel(progress)}</strong></div>
       <div class="task-times"><span>${remaining == null ? formatTime(task.completed_at) : durationLabel(remaining)}</span><small>${remaining == null ? "完成時間" : `預計 ${formatTime(task.predicted_end_at)}`}</small></div>
@@ -610,8 +771,14 @@ function renderTasks() {
 }
 
 function renderConnections() {
-  $("#connection-grid").innerHTML = (state.data.providers || []).filter((item) => !item.id.startsWith("ollama:") || item.available).slice(0, 8).map((provider) => `
-    <article class="connection-card"><div class="connection-head"><span class="provider-logo ${providerClass(provider)}">${escapeHtml(providerInitial(provider))}</span><div><strong>${escapeHtml(provider.label)}</strong><small>${escapeHtml(provider.kind.toUpperCase())}</small></div></div><div class="connection-state ${provider.available ? "available" : ""}"><i></i><span>${escapeHtml(provider.available ? "已連線" : provider.detail)}</span></div></article>`).join("");
+  $("#connection-grid").innerHTML = (state.data.providers || []).filter((item) => ["codex", "gemini"].includes(item.id)).map((provider) => `
+    <article class="connection-card" data-provider-id="${escapeHtml(provider.id)}" title="${["codex", "gemini"].includes(provider.id) ? "點擊啟動 Google 統一登入與後台雙 CLI 自動授權" : escapeHtml(provider.label)}"><div class="connection-head"><span class="provider-logo ${providerClass(provider)}">${providerBadgeContent(provider)}</span><div><strong>${escapeHtml(provider.label)}</strong><small>${escapeHtml(provider.kind.toUpperCase())}</small></div></div><div class="connection-state ${provider.available ? "available" : ""}"><i></i><span>${escapeHtml(provider.available ? "已連線" : provider.detail)}</span></div></article>`).join("");
+  $$(".connection-card", $("#connection-grid")).forEach((card) => {
+    if (["codex", "gemini"].includes(card.dataset.providerId)) {
+      card.style.cursor = "pointer";
+      card.addEventListener("click", () => startGoogleUnifiedLogin());
+    }
+  });
 }
 
 function renderModels() {
@@ -627,7 +794,12 @@ function renderModels() {
     </article>`;
   }).join("");
   $$(".model-pull").forEach((button) => button.addEventListener("click", () => pullModel(button.dataset.modelId)));
-  $$(".model-source").forEach((button) => button.addEventListener("click", () => window.open(button.dataset.source, "_blank", "noopener")));
+  $$(".model-source").forEach((button) => button.addEventListener("click", () => {
+    trigger3DAnimation("open_file", "開啟模型官方來源頁面", button.dataset.source || "", {
+      providers: state.selectedProviders,
+    });
+    window.open(button.dataset.source, "_blank", "noopener");
+  }));
   const readiness = state.data.model_readiness || {};
   $("#training-readiness").innerHTML = `<span class="note-mark"><svg viewBox="0 0 24 24"><path d="M12 3 2.8 20h18.4L12 3Z"/><path d="M12 9v5M12 17.5v.1"/></svg></span><div><strong>${readiness.lora_training?.ready ? "這台電腦可進行 LoRA 訓練" : "這台電腦不符合 32B / 48B 訓練需求"}</strong><span>${escapeHtml(readiness.lora_training?.detected || "")}。${escapeHtml(readiness.lora_training?.requires || "")}。模型下載與真正權重訓練會分開顯示。</span></div>`;
 }
@@ -697,8 +869,19 @@ async function generateImage() {
 
 function renderSchedules() {
   const schedules = state.data.schedules || [];
-  $("#schedule-list").innerHTML = schedules.length ? schedules.map((schedule) => `
-    <article class="schedule-row"><div class="schedule-primary"><span class="schedule-icon"><svg viewBox="0 0 24 24">${schedule.mode === "image" ? '<rect x="4" y="5" width="16" height="14" rx="2"/><path d="m5 17 4-4 3 3 3-2 4 3"/>' : '<circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/>'}</svg></span><div><strong>${escapeHtml(schedule.name)}</strong><small>${schedule.mode === "image" ? "ComfyUI 繪圖" : escapeHtml((schedule.provider_ids || []).map((id) => findProvider(id).label).join(" · "))}</small></div></div><div class="schedule-cell"><span>${escapeHtml(schedule.start_time)}–${escapeHtml(schedule.end_time)}</span><small>允許時段</small></div><div class="schedule-cell"><span>每 ${schedule.interval_minutes || 1440} 分</span><small>單次上限 ${schedule.duration_minutes} 分</small></div><div class="schedule-actions"><button class="soft-button schedule-toggle" data-id="${escapeHtml(schedule.id)}">${schedule.enabled ? "暫停" : "啟用"}</button><button class="icon-button schedule-delete" data-id="${escapeHtml(schedule.id)}" title="刪除"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 3h6l1 4H8l1-4ZM7 7l1 14h8l1-14M10 11v6M14 11v6"/></svg></button></div></article>`).join("") : `<div class="schedule-empty">尚未建立排程。新增後，工作台開啟期間會在指定時段自動開始。</div>`;
+  $("#schedule-list").innerHTML = schedules.length ? schedules.map((schedule) => {
+    const pids = new Set((schedule.provider_ids || []).map((id) => String(id).toLowerCase()));
+    const scheduleIcon = schedule.mode === "image"
+      ? `<svg viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="2"/><path d="m5 17 4-4 3 3 3-2 4 3"/></svg>`
+      : pids.has("codex") && pids.has("gemini")
+        ? `<img class="provider-mascot-icon provider-mascot-pair" src="/assets/cli-mascots/codex-gemini-pair-snapped.png" alt="" decoding="async">`
+        : pids.has("codex")
+          ? `<img class="provider-mascot-icon" src="/assets/cli-mascots/codex-black-cat.png" alt="Codex" decoding="async">`
+          : pids.has("gemini")
+            ? `<img class="provider-mascot-icon" src="/assets/cli-mascots/gemini-white-cat.png" alt="Gemini" decoding="async">`
+            : `<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7v5l3.5 2"/></svg>`;
+    return `<article class="schedule-row"><div class="schedule-primary"><span class="schedule-icon">${scheduleIcon}</span><div><strong>${escapeHtml(schedule.name)}</strong><small>${schedule.mode === "image" ? "ComfyUI 繪圖" : escapeHtml((schedule.provider_ids || []).map((id) => findProvider(id).label).join(" · "))}</small></div></div><div class="schedule-cell"><span>${escapeHtml(schedule.start_time)}–${escapeHtml(schedule.end_time)}</span><small>允許時段</small></div><div class="schedule-cell"><span>每 ${schedule.interval_minutes || 1440} 分</span><small>單次上限 ${schedule.duration_minutes} 分</small></div><div class="schedule-actions"><button class="soft-button schedule-toggle" data-id="${escapeHtml(schedule.id)}">${schedule.enabled ? "暫停" : "啟用"}</button><button class="icon-button schedule-delete" data-id="${escapeHtml(schedule.id)}" title="刪除"><svg viewBox="0 0 24 24"><path d="M4 7h16M9 3h6l1 4H8l1-4ZM7 7l1 14h8l1-14M10 11v6M14 11v6"/></svg></button></div></article>`;
+  }).join("") : `<div class="schedule-empty">尚未建立排程。新增後，工作台開啟期間會在指定時段自動開始。</div>`;
   $$(".schedule-toggle").forEach((button) => button.addEventListener("click", () => updateSchedule(button.dataset.id, "toggle")));
   $$(".schedule-delete").forEach((button) => button.addEventListener("click", () => updateSchedule(button.dataset.id, "delete")));
 }
@@ -706,7 +889,12 @@ function renderSchedules() {
 function renderResearch() {
   const docs = state.data.research || [];
   $("#research-list").innerHTML = docs.length ? docs.map((document) => `
-    <article class="research-card"><h3>${escapeHtml(document.title)}</h3><a href="${escapeHtml(document.url)}" target="_blank" rel="noreferrer">${escapeHtml(document.url)}</a><p>${escapeHtml(document.excerpt || "")}</p></article>`).join("") : `<div class="research-empty">尚未擷取任何來源。</div>`;
+    <article class="research-card"><h3>${escapeHtml(document.title)}</h3><a class="research-link" data-title="${escapeHtml(document.title)}" href="${escapeHtml(document.url)}" target="_blank" rel="noreferrer">${escapeHtml(document.url)}</a><p>${escapeHtml(document.excerpt || "")}</p></article>`).join("") : `<div class="research-empty">尚未擷取任何來源。</div>`;
+  $$(".research-link", $("#research-list")).forEach((link) => link.addEventListener("click", () => {
+    trigger3DAnimation("open_file", `開啟研究來源：${link.dataset.title || link.href}`, link.href, {
+      providers: state.selectedProviders,
+    });
+  }));
   $("#crawler-enabled").checked = Boolean(state.data.settings?.crawler_enabled);
 }
 
@@ -756,6 +944,7 @@ function switchView(view) {
   if (view === "models") refreshModels();
   if (view === "images") refreshImages();
   if (view === "automations") refreshSchedules();
+  if (view === "integrations") refreshAccountStatus(false);
   document.body.classList.remove("mobile-nav-open");
 }
 
@@ -879,6 +1068,10 @@ async function openFiles() {
   state.drawerFiles = new Set(state.selectedFiles);
   $("#file-drawer").classList.remove("hidden");
   $("#drawer-backdrop").classList.remove("hidden");
+  trigger3DAnimation("open_file", "開啟專案檔案艙", "目前選取的 AI 正在展開檔案視景", {
+    path: state.filePath || "",
+    providers: state.selectedProviders,
+  });
   await loadFiles();
 }
 
@@ -909,8 +1102,16 @@ async function loadFiles(path = null) {
       const checkbox = $("input", row);
       checkbox.addEventListener("change", () => toggleDrawerFile(row.dataset.path, checkbox.checked));
       $(".file-name", row).addEventListener("dblclick", () => {
-        if (row.dataset.dir === "true") loadFiles(row.dataset.path);
-        else previewFile(row.dataset.path);
+        if (row.dataset.dir === "true") {
+          const dirName = row.dataset.path.split(/[\\/]/).pop() || row.dataset.path;
+          trigger3DAnimation("open_file", `展開資料夾：${dirName}`, row.dataset.path, {
+            path: row.dataset.path,
+            providers: state.selectedProviders,
+          });
+          loadFiles(row.dataset.path);
+        } else {
+          previewFile(row.dataset.path);
+        }
       });
       $(".file-name", row).addEventListener("click", () => {
         if (row.dataset.dir === "true") return;
@@ -938,9 +1139,14 @@ function updateDrawerSelectionLabel() {
 
 async function previewFile(path) {
   try {
+    const fileName = path.split(/[\\/]/).pop();
+    trigger3DAnimation("open_file", `開啟檔案：${fileName}`, path, {
+      path,
+      providers: state.selectedProviders,
+    });
     const query = new URLSearchParams({ project_id: state.projectId, path });
     const data = await api(`/api/file?${query}`);
-    $("#preview-name").textContent = path.split(/[\\/]/).pop();
+    $("#preview-name").textContent = fileName;
     $("#preview-content").textContent = data.binary ? `二進位檔案 · ${fileSize(data.size)}，無法文字預覽。` : data.content;
     $("#file-preview").classList.remove("hidden");
   } catch (error) {
@@ -952,6 +1158,15 @@ function useSelectedFiles() {
   state.selectedFiles = new Set(state.drawerFiles);
   renderSelectedFileChips();
   closeFiles();
+  if (state.selectedFiles.size > 0) {
+    const files = [...state.selectedFiles];
+    trigger3DAnimation(
+      "open_file",
+      `掛載檔案至對話 (${files.length})`,
+      files.slice(0, 2).join(" · "),
+      { files, providers: state.selectedProviders }
+    );
+  }
   $("#prompt-input").focus();
 }
 
@@ -968,6 +1183,14 @@ async function importFiles(files, index = 0, approvalId = null) {
   if (index >= files.length) {
     $("#file-import-input").value = "";
     await loadFiles(state.filePath);
+    if (files.length > 0) {
+      trigger3DAnimation(
+        "open_file",
+        `已匯入檔案 (${files.length})`,
+        files.map((item) => item.name).slice(0, 2).join(" · "),
+        { path: state.filePath, providers: state.selectedProviders }
+      );
+    }
     toast(`已匯入 ${files.length} 個檔案`);
     return;
   }
@@ -1010,7 +1233,13 @@ async function refreshTaskModal() {
   if (!task) return;
   const provider = findProvider(task.provider_id);
   const progress = taskDisplayProgress(task);
-  $("#task-modal-provider").textContent = `${provider.label} · ${task.status}`;
+  const providerEl = $("#task-modal-provider");
+  if (providerEl) {
+    providerEl.style.display = "inline-flex";
+    providerEl.style.alignItems = "center";
+    providerEl.style.gap = "6px";
+    providerEl.innerHTML = `${providerBadgeContent(provider)}<span>${escapeHtml(provider.label)} · ${escapeHtml(task.status)}</span>`;
+  }
   $("#task-modal-title").textContent = task.title;
   $("#task-modal-stage").textContent = task.stage;
   $("#task-modal-percent").textContent = progressLabel(progress);
@@ -1157,6 +1386,89 @@ function renderIntegrations() {
   }
 }
 
+function renderAccounts() {
+  const snapshot = state.accounts;
+  if (!snapshot) return;
+  for (const provider of ["codex", "gemini"]) {
+    const item = snapshot[provider] || {};
+    const select = $(`#${provider}-account-select`);
+    const list = $(`#${provider}-account-list`);
+    const badge = $(`#${provider}-cli-state`);
+    if (!select || !list || !badge) continue;
+    const accounts = item.accounts || [];
+    const previousSelection = select.value;
+    badge.textContent = item.installed ? "CLI 已安裝" : "CLI 未安裝";
+    badge.className = `status-pill ${item.installed ? "green" : "warning"}`;
+    select.innerHTML = accounts.map((account) => `<option value="${escapeHtml(account.id)}" ${account.active ? "selected" : ""}>${escapeHtml(account.label)}${account.active ? " · 使用中" : ""}</option>`).join("");
+    if (accounts.some((account) => account.id === previousSelection)) select.value = previousSelection;
+    list.innerHTML = accounts.map((account) => {
+      const quota = account.usage?.windows?.length
+        ? account.usage.windows.map((window) => `<div class="quota-row"><div><span>${escapeHtml(window.label)}</span><strong>${Number(window.remaining_percent).toFixed(1)}%</strong></div><div class="quota-track"><i style="width:${Math.max(0, Math.min(100, Number(window.remaining_percent) || 0))}%"></i></div></div>`).join("")
+        : (provider === "codex" && account.usage_error
+          ? `<small class="account-muted">${escapeHtml(account.usage_error)}</small>`
+          : (provider === "gemini" ? `<small class="account-muted">不提供可驗證的總剩餘配額</small>` : ""));
+      return `<article class="cli-account-row ${account.active ? "active" : ""}"><div class="cli-account-main"><span class="integration-light ${account.state === "authenticated" || account.state === "credentials_present" ? "ready" : "setup"}"></span>${providerBadgeContent({ id: provider, label: provider })}<div><strong>${escapeHtml(account.label)}</strong><small>${escapeHtml(account.detail || "狀態未知")}</small></div><span class="account-active-tag">${account.active ? "ACTIVE" : ""}</span></div>${quota}</article>`;
+    }).join("") || `<div class="account-empty">尚無帳號資料</div>`;
+  }
+  const usageNote = $("#account-usage-note");
+  if (usageNote) usageNote.textContent = `${snapshot.codex?.quota_note || "Codex 用量尚未載入。"} ${snapshot.gemini?.quota_note || ""}`;
+}
+
+async function refreshAccountStatus(includeUsage = false) {
+  if (!state.data) return;
+  try {
+    const query = new URLSearchParams({ project_id: state.projectId || "" });
+    if (includeUsage) query.set("usage", "1");
+    state.accounts = await api(`/api/accounts?${query}`);
+    renderAccounts();
+  } catch (error) {
+    toast(error.message, "error");
+  }
+}
+
+async function startGoogleUnifiedLogin() {
+  trigger3DAnimation(
+    "login",
+    "Google 統一登入中",
+    "系統後台正在自動登入 Codex CLI 與 Gemini CLI（免手動終端操作）",
+    { providers: ["codex", "gemini"] }
+  );
+  try {
+    const result = await api("/api/accounts/google-login", {
+      method: "POST",
+      body: { label: "Google 統一登入" },
+    });
+    toast(result.message || "Google 登入已啟動，系統後台正自動完成 Codex CLI 與 Gemini CLI 授權。");
+    await refreshAccountStatus(false);
+    state.data.providers = await api("/api/providers");
+    renderProviderMenu();
+    renderSelectedProviders();
+    renderConnections();
+  } catch (error) {
+    toast(error.message, "error", 7000);
+  }
+}
+
+async function addCliAccount(_provider) {
+  await startGoogleUnifiedLogin();
+}
+
+async function activateCliAccount(provider) {
+  const profileId = $(`#${provider}-account-select`).value;
+  const label = provider === "codex" ? "Codex CLI" : "Gemini CLI";
+  trigger3DAnimation(
+    "login",
+    `切換 ${label} 帳號設定`,
+    `Profile: ${profileId}`,
+    { providers: [provider] }
+  );
+  try {
+    await api("/api/accounts/activate", { method: "POST", body: { provider, profile_id: profileId } });
+    toast(`${provider === "codex" ? "Codex" : "Gemini"} 帳號已切換；新工作會使用此帳號。`);
+    await refreshAccountStatus(false);
+  } catch (error) { toast(error.message, "error", 7000); }
+}
+
 function renderTaskOperatorDetails(task) {
   const target = $("#task-operator-details");
   if (!target) return;
@@ -1198,6 +1510,11 @@ async function publishPlay(approvalId = null) {
       commit: $("#play-commit").checked, ...(approvalId ? { approval_id: approvalId } : {}),
     }});
     const task = result.task || result; state.tasks.unshift(task);
+    const fileName = artifact.split(/[\\/]/).pop() || artifact;
+    trigger3DAnimation("open_file", `開啟封裝檔案並送交驗證：${fileName}`, `${packageName} · ${artifact}`, {
+      path: artifact,
+      providers: state.selectedProviders,
+    });
     toast($("#play-commit").checked ? "Google Play COMMIT 工作已開始" : "Google Play 驗證工作已開始"); switchView("tasks");
   } catch (error) {
     if (error.status === 409 && error.data?.approval) showApproval(error.data.approval, (id) => publishPlay(id));
@@ -1277,6 +1594,9 @@ async function fetchResearch() {
     state.data.research.unshift({ ...document, excerpt: document.text?.slice(0, 500) });
     input.value = "";
     renderResearch();
+    trigger3DAnimation("open_file", `已索引研究文件：${document.title || url}`, url, {
+      providers: state.selectedProviders,
+    });
     toast(`已索引：${document.title}`);
   } catch (error) { toast(error.message, "error", 6000); }
   finally { $("#fetch-research").disabled = false; }
@@ -1379,6 +1699,10 @@ async function addProjectFromModal(event) {
     localStorage.setItem("aihub.project", project.id);
     $("#project-modal").close();
     renderProjects();
+    trigger3DAnimation("open_file", `開啟專案：${project.name}`, project.path || "", {
+      path: project.path || "",
+      providers: state.selectedProviders,
+    });
     await createNewChat();
   } catch (error) { toast(error.message, "error"); }
 }
@@ -1387,7 +1711,13 @@ async function nativeFolderPicker() {
   $("#native-folder-picker").disabled = true;
   try {
     const result = await api("/api/dialog/folder", { method: "POST", body: {} });
-    if (result.path) $("#project-path").value = result.path;
+    if (result.path) {
+      $("#project-path").value = result.path;
+      trigger3DAnimation("open_file", "已選取專案資料夾", result.path, {
+        path: result.path,
+        providers: state.selectedProviders,
+      });
+    }
   } catch (error) { toast(error.message, "error"); }
   finally { $("#native-folder-picker").disabled = false; }
 }
@@ -1397,6 +1727,13 @@ async function handleProjectChange() {
   localStorage.setItem("aihub.project", state.projectId);
   state.filePath = null;
   state.selectedFiles.clear();
+  const project = (state.data.projects || []).find((item) => item.id === state.projectId);
+  if (project) {
+    trigger3DAnimation("open_file", `切換專案：${project.name}`, project.path || "", {
+      path: project.path || "",
+      providers: state.selectedProviders,
+    });
+  }
   const matching = state.data.conversations.find((item) => item.project_id === state.projectId);
   if (matching) {
     state.conversationId = matching.id;
@@ -1406,6 +1743,7 @@ async function handleProjectChange() {
     await createNewChat();
   }
   renderAll();
+  if (state.currentView === "integrations") await refreshAccountStatus(false);
 }
 
 async function refreshEverything() {
@@ -1457,11 +1795,33 @@ function bindEvents() {
   $("#attach-file").addEventListener("click", openFiles);
   $("#close-files").addEventListener("click", closeFiles);
   $("#drawer-backdrop").addEventListener("click", closeFiles);
-  $("#file-up").addEventListener("click", () => state.fileParent && loadFiles(state.fileParent));
-  $("#file-refresh").addEventListener("click", () => loadFiles(state.filePath));
+  $("#file-up").addEventListener("click", async () => {
+    const parent = state.fileParent;
+    if (!parent) return;
+    const folderName = parent.split(/[\\/]/).filter(Boolean).pop() || "專案根目錄";
+    trigger3DAnimation("open_file", `返回上層資料夾：${folderName}`, parent, {
+      path: parent,
+      providers: state.selectedProviders,
+    });
+    await loadFiles(parent);
+  });
+  $("#file-refresh").addEventListener("click", async () => {
+    const folderName = (state.filePath || "").split(/[\\/]/).filter(Boolean).pop() || "專案根目錄";
+    trigger3DAnimation("open_file", `重新載入資料夾：${folderName}`, state.filePath || "", {
+      path: state.filePath || "",
+      providers: state.selectedProviders,
+    });
+    await loadFiles(state.filePath);
+  });
   $("#file-open-explorer").addEventListener("click", async () => {
-    try { await api("/api/open-path", { method: "POST", body: { project_id: state.projectId, path: state.filePath } }); }
-    catch (error) { toast(error.message, "error"); }
+    try {
+      const folderName = (state.filePath || "").split(/[\\/]/).pop() || "專案根目錄";
+      trigger3DAnimation("open_file", `開啟檔案總管：${folderName}`, state.filePath || "", {
+        path: state.filePath || "",
+        providers: state.selectedProviders,
+      });
+      await api("/api/open-path", { method: "POST", body: { project_id: state.projectId, path: state.filePath } });
+    } catch (error) { toast(error.message, "error"); }
   });
   $("#file-import").addEventListener("click", () => $("#file-import-input").click());
   $("#file-import-input").addEventListener("change", (event) => importFiles([...event.target.files]));
@@ -1484,7 +1844,14 @@ function bindEvents() {
     openTerminal(`& '${root.replaceAll("'", "''")}\\setup.ps1' -InstallCli`);
     toast("已填入安裝命令；確認後按執行");
   });
-  $("#refresh-integrations").addEventListener("click", refreshEverything);
+  $("#refresh-integrations").addEventListener("click", async () => { await refreshEverything(); await refreshAccountStatus(false); });
+  $("#refresh-account-usage").addEventListener("click", () => refreshAccountStatus(true));
+  $("#topbar-google-login")?.addEventListener("click", startGoogleUnifiedLogin);
+  $("#google-unified-login")?.addEventListener("click", startGoogleUnifiedLogin);
+  $("#login-codex-account")?.addEventListener("click", startGoogleUnifiedLogin);
+  $("#login-gemini-account")?.addEventListener("click", startGoogleUnifiedLogin);
+  $("#activate-codex-account")?.addEventListener("click", () => activateCliAccount("codex"));
+  $("#activate-gemini-account")?.addEventListener("click", () => activateCliAccount("gemini"));
   $("#sync-official-models").addEventListener("click", syncOfficialModels);
   $("#run-maintenance").addEventListener("click", runMaintenanceNow);
   $("#publish-play").addEventListener("click", () => publishPlay());
@@ -1492,7 +1859,14 @@ function bindEvents() {
   $("#play-use-selected").addEventListener("click", () => {
     const candidate = [...state.selectedFiles].find((path) => /\.(apk|aab)$/i.test(path));
     if (!candidate) toast("目前選取範圍沒有 APK/AAB", "error");
-    else $("#play-artifact").value = candidate;
+    else {
+      $("#play-artifact").value = candidate;
+      const fileName = candidate.split(/[\\/]/).pop() || candidate;
+      trigger3DAnimation("open_file", `載入選取封裝檔：${fileName}`, candidate, {
+        path: candidate,
+        providers: state.selectedProviders,
+      });
+    }
   });
   $("#refresh-images").addEventListener("click", refreshImages);
   $("#generate-image").addEventListener("click", generateImage);
@@ -1530,6 +1904,9 @@ function bindEvents() {
   $("#save-settings").addEventListener("click", saveSettings);
   $("#export-conversation").addEventListener("click", () => {
     if (!state.conversationId) return;
+    trigger3DAnimation("open_file", "匯出對話紀錄檔案", state.conversation?.title || state.conversationId, {
+      providers: state.selectedProviders,
+    });
     const anchor = document.createElement("a");
     anchor.href = `/api/conversations/${encodeURIComponent(state.conversationId)}/export`;
     anchor.download = "";
@@ -1549,6 +1926,9 @@ function bindEvents() {
   });
   document.addEventListener("keydown", (event) => {
     if (event.ctrlKey && event.key.toLowerCase() === "n") { event.preventDefault(); createNewChat(); }
+    if (event.altKey && event.key === "1") { event.preventDefault(); quickSwitchModel("codex"); }
+    if (event.altKey && event.key === "2") { event.preventDefault(); quickSwitchModel("gemini"); }
+    if (event.altKey && event.key === "3") { event.preventDefault(); quickSwitchModel("dual"); }
     if (event.key === "Escape") {
       $("#provider-menu").classList.add("hidden");
       if (!$("#file-drawer").classList.contains("hidden")) closeFiles();
@@ -1557,3 +1937,54 @@ function bindEvents() {
 }
 
 initialize();
+
+
+// --- Plugins View Logic ---
+async function loadPlugins() {
+  const container = $("#plugin-list-grid");
+  if (!container) return;
+  try {
+    const data = await api("/api/plugins");
+    const plugins = data.plugins || [];
+    container.innerHTML = plugins.map(p => {
+      const isEnabled = p.enabled;
+      const toolsCount = (p.tools || []).length;
+      return `
+        <article class="plugin-card ${isEnabled ? '' : 'disabled'}" data-plugin-id="${escapeHtml(p.id)}">
+          <div class="plugin-header">
+            <span class="plugin-icon">${escapeHtml(p.icon || '🔌')}</span>
+            <div class="plugin-title-box">
+              <h3>${escapeHtml(p.name)} <span class="plugin-version">v${escapeHtml(p.version)}</span></h3>
+              <span class="plugin-author">${escapeHtml(p.author)} · ${escapeHtml(p.id)}</span>
+            </div>
+          </div>
+          <p class="plugin-desc">${escapeHtml(p.description)}</p>
+          <div class="plugin-footer">
+            <span class="plugin-tools-badge">⚡ ${toolsCount} 個擴充工具</span>
+            <button class="plugin-toggle-btn ${isEnabled ? 'on' : 'off'}" data-toggle-plugin="${escapeHtml(p.id)}">
+              ${isEnabled ? '🟢 已啟用' : '⚪ 已停用'}
+            </button>
+          </div>
+        </article>
+      `;
+    }).join("");
+
+    $$("[data-toggle-plugin]", container).forEach(btn => {
+      btn.addEventListener("click", async () => {
+        const pid = btn.dataset.togglePlugin;
+        try {
+          btn.disabled = true;
+          await api("/api/plugins/toggle", { method: "POST", body: { id: pid } });
+          toast(`已切換外掛狀態`);
+          await loadPlugins();
+        } catch (err) {
+          toast(err.message, "error");
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    });
+  } catch (err) {
+    container.innerHTML = `<p class="error-msg">載入外掛清單失敗: ${escapeHtml(err.message)}</p>`;
+  }
+}
