@@ -35,9 +35,13 @@
         imgR.src = getFrameSrc(`${cat}-${act}-${i}`);
         frames[keyR] = imgR;
 
-        const imgL = new Image();
-        imgL.src = getFrameSrc(`${cat}-${act}-flip-${i}`);
-        frames[keyL] = imgL;
+        if (act === "idle") {
+          frames[keyL] = imgR;
+        } else {
+          const imgL = new Image();
+          imgL.src = getFrameSrc(`${cat}-${act}-flip-${i}`);
+          frames[keyL] = imgL;
+        }
       }
     });
   });
@@ -182,11 +186,19 @@
       ctx.fill();
 
       // Draw mascot
-      if (img && img.complete) {
+      if (img && img.complete && img.naturalWidth > 0) {
         const bob = frameIdx % 2 === 1 ? 1 : 0;
         const drawW = 38;
         const drawH = 38;
-        ctx.drawImage(img, st.x - drawW / 2, st.y - drawH / 2 + bob, drawW, drawH);
+        if (st.action === "idle" && facing === "left") {
+          ctx.save();
+          ctx.translate(st.x, st.y + bob);
+          ctx.scale(-1, 1);
+          ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+          ctx.restore();
+        } else {
+          ctx.drawImage(img, st.x - drawW / 2, st.y - drawH / 2 + bob, drawW, drawH);
+        }
       }
 
       // Name badge when working
@@ -201,7 +213,7 @@
     // Draw fight sparks / hit effects
     if (fightFxActive && sparks.length) {
       const fxImg = sparks[Math.floor(tick / 2) % sparks.length];
-      if (fxImg && fxImg.complete) {
+      if (fxImg && fxImg.complete && fxImg.naturalWidth > 0) {
         ctx.drawImage(fxImg, fightFxPos[0] - 16, fightFxPos[1] - 16, 32, 32);
       }
       const words = ["POW!", "CLASH!", "WHACK!", "MEOW!"];

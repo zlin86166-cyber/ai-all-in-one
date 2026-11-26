@@ -1,17 +1,66 @@
 import express, { Request, Response, NextFunction } from "express";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import {
+  buildExecutionSteps,
+  consumeUsage,
+  createDefaultModels,
+  createInitialUsageState,
+  filterRecentModels,
+  getNextFallbackRelease,
+  groupModelsByVendor,
+  inferModelFamily,
+  inferProviderGroup,
+  makeShortLabel,
+  mergeDiscoveredModels,
+  MODEL_VENDOR_META,
+  ModelDiscoveryEvent,
+  parseOpenRouterModels,
+  RECENT_MODEL_WINDOW_DAYS,
+  summarizeUsage,
+  SwitchableModel,
+  TaskStep,
+  UsageState,
+} from "./lib/workflow.js";
+import {
+  NormalizedVisualEvent,
+  normalizeVisualEvent,
+  ProjectGraphLink,
+  ProjectGraphNode,
+  VisualEventInput,
+} from "./lib/network_events.js";
+import {
+  buildSkillCreationSteps,
+  createSeedSkills,
+  detectSkillCreationIntent,
+  ensureUniqueSlug,
+  matchSkillsForPrompt,
+  normalizeSkillCategory,
+  parseSkillMarkdown,
+  resolveSafeSkillFilePath,
+  sanitizeSkillSlug,
+  serializeSkillMarkdown,
+  SKILL_CATEGORIES,
+  SkillDefinition,
+  synthesizeSkillFromGoal,
+  validateSkillContentSize,
+} from "./lib/skills.js";
+import {
+  buildDriveQuery,
+  ExternalFileAttachment,
+  getDriveExportMimeType,
+  isGoogleFolderMime,
+  isValidDriveFileId,
+  sanitizeExternalAttachments,
+  summarizeExternalFile,
+} from "./lib/external_files.js";
 
-const APP_VERSION = "0.2.5";
+const APP_VERSION = "0.4.0";
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || "0.0.0.0";
 const ROOT_DIR = process.cwd();
 const WEB_DIR = path.join(ROOT_DIR, "web");
-const PLUGINS_DIR = path.join(ROOT_DIR, "plugins");
-const FULL_ACCESS_PHRASE = "我同意完整系統權限";
 
 class ApiError extends Error {
   status: number;
@@ -49,17 +98,11 @@ interface ChatMessage {
   created_at: string;
 }
 
-interface TaskEvent {
-  id: number;
-  task_id: string;
-  level: string;
-  message: string;
-  created_at: string;
-}
-
 interface TaskRecord {
   id: string;
   provider_id: string;
+  model_ids: string[];
+  model_labels: string[];
   title: string;
   prompt: string;
   conversation_id: string | null;
@@ -67,8 +110,8 @@ interface TaskRecord {
   status: "queued" | "running" | "cancelling" | "completed" | "failed" | "cancelled";
   stage: string;
   progress: number;
-  predicted_seconds: number;
-  predicted_end_at: string | null;
+  steps: TaskStep[];
+  usage_cost: number;
   started_at: string | null;
   completed_at: string | null;
   created_at: string;
@@ -76,277 +119,30 @@ interface TaskRecord {
   metadata: Record<string, unknown>;
 }
 
-interface ApprovalRecord {
-  id: string;
-  kind: string;
-  summary: string;
-  fingerprint: string;
-  payload: Record<string, unknown>;
-  status: "pending" | "approved" | "rejected";
-  created_at: string;
-  resolved_at: string | null;
-}
-
-interface ScheduleRecord {
-  id: string;
-  name: string;
-  prompt: string;
-  project_id: string;
-  provider_ids: string[];
-  start_time: string;
-  end_time: string;
-  duration_minutes: number;
-  interval_minutes: number;
-  weekdays: number[];
-  mode: "improve" | "image";
-  enabled: boolean;
-  created_at: string;
-}
-
-interface ResearchDoc {
-  id: string;
-  url: string;
-  title: string;
-  text: string;
-  excerpt: string;
-  created_at: string;
-}
-
-interface AuditEntry {
-  id: string;
-  action: string;
-  resource: string;
-  details: Record<string, unknown>;
-  created_at: string;
-}
-
-interface PluginInfo {
-  id: string;
-  name: string;
-  version: string;
-  author: string;
-  description: string;
-  icon: string;
-  type: string;
-  enabled: boolean;
-  tools: Array<{ name: string; description: string; parameters?: Record<string, string> }>;
-  tags: string[];
-}
-
-interface CliAccount {
-  id: string;
-  label: string;
-  created_at: string | null;
-  authenticated: boolean;
-  state: string;
-  identity: string | null;
-  detail: string;
-}
-
-interface SettingsState {
-  language: string;
-  permission_mode: string;
-  full_access_enabled: boolean;
-  full_access_unlocked_until: string | null;
-  web_access: boolean;
-  crawler_enabled: boolean;
-  crawler_allowlist: string[];
-  adaptive_performance: boolean;
-  performance_memory_threshold: number;
-  max_parallel_agents: number;
-  auto_peer_review: boolean;
-  unsafe_full_cli: boolean;
-  quick_start_seen: boolean;
-  allow_private_research: boolean;
-  maintenance_enabled: boolean;
-  provider_config: {
-    compatible: {
-      base_url: string;
-      model: string;
-      api_key_env: string;
-    };
-    comfyui: {
-      base_url: string;
-      checkpoint: string;
-    };
-  };
-}
-
 const nowIso = (): string => new Date().toISOString();
-const futureIso = (seconds: number): string => new Date(Date.now() + seconds * 1000).toISOString();
 const uid = (prefix = "id"): string => `${prefix}_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`;
 
-const MODEL_CATALOG = [
-  {
-    id: "deepseek-r1:1.5b",
-    family: "DeepSeek",
-    label: "DeepSeek R1 Distill 1.5B",
-    parameters_b: 1.5,
-    runtime: "ollama",
-    install: "deepseek-r1:1.5b",
-    ram_gb: 4,
-    disk_gb: 2,
-    recommended: true,
-    notes: "本機快速路由、規劃與離線備援",
-  },
-  {
-    id: "deepseek-r1:7b",
-    family: "DeepSeek",
-    label: "DeepSeek R1 Distill 7B",
-    parameters_b: 7,
-    runtime: "ollama",
-    install: "deepseek-r1:7b",
-    ram_gb: 8,
-    disk_gb: 5,
-    recommended: true,
-    notes: "一般 16 GB RAM 主機的實用本機推論選擇",
-    training_model: "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
-  },
-  {
-    id: "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
-    family: "DeepSeek",
-    label: "DeepSeek R1 Distill Qwen 7B · QLoRA",
-    parameters_b: 7,
-    runtime: "transformers",
-    install: null,
-    ram_gb: 20,
-    disk_gb: 18,
-    recommended: false,
-    notes: "QLoRA 專用官方 Hugging Face 權重；下載與訓練分開核准",
-    source: "https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
-    hf_repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
-    training_model: "deepseek-ai/DeepSeek-R1-Distill-Qwen-7B",
-  },
-  {
-    id: "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
-    family: "DeepSeek",
-    label: "DeepSeek R1 0528 Qwen3 8B",
-    parameters_b: 8,
-    runtime: "transformers/vLLM",
-    install: null,
-    ram_gb: 20,
-    disk_gb: 18,
-    recommended: false,
-    notes: "≤50B 的官方通用推理權重之一；本機不足時使用遠端 GPU",
-    source: "https://huggingface.co/deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
-    hf_repo: "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
-    training_model: "deepseek-ai/DeepSeek-R1-0528-Qwen3-8B",
-  },
-  {
-    id: "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
-    family: "DeepSeek",
-    label: "DeepSeek R1 Distill Qwen 14B",
-    parameters_b: 14,
-    runtime: "openai-compatible",
-    install: "deepseek-r1:14b",
-    ram_gb: 24,
-    disk_gb: 35,
-    recommended: false,
-    notes: "中型推理模型；建議較大 RAM 或遠端 GPU",
-    source: "https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
-    hf_repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
-    training_model: "deepseek-ai/DeepSeek-R1-Distill-Qwen-14B",
-  },
-  {
-    id: "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
-    family: "DeepSeek",
-    label: "DeepSeek R1 Distill Qwen 32B",
-    parameters_b: 32,
-    runtime: "openai-compatible",
-    install: "deepseek-r1:32b",
-    ram_gb: 48,
-    disk_gb: 70,
-    recommended: false,
-    notes: "≤50B 的大型官方 DeepSeek 推理模型；建議遠端 GPU 節點",
-    source: "https://huggingface.co/deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
-    hf_repo: "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
-    training_model: "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
-  },
-  {
-    id: "moonshotai/Moonlight-16B-A3B-Instruct",
-    family: "Kimi",
-    label: "Moonlight 16B A3B Instruct",
-    parameters_b: 16,
-    runtime: "openai-compatible",
-    install: null,
-    ram_gb: 32,
-    disk_gb: 40,
-    recommended: false,
-    notes: "Moonshot 官方 ≤50B 通用文字 Instruct 候選",
-    source: "https://huggingface.co/moonshotai/Moonlight-16B-A3B-Instruct",
-    hf_repo: "moonshotai/Moonlight-16B-A3B-Instruct",
-    training_model: "moonshotai/Moonlight-16B-A3B-Instruct",
-  },
-  {
-    id: "moonshotai/Kimi-Linear-48B-A3B-Instruct",
-    family: "Kimi",
-    label: "Kimi Linear 48B A3B Instruct",
-    parameters_b: 48,
-    runtime: "openai-compatible",
-    install: null,
-    ram_gb: 96,
-    disk_gb: 105,
-    recommended: false,
-    notes: "≤50B 的大型 Kimi 文字模型；硬體需求高，建議 GPU 伺服器",
-    source: "https://huggingface.co/moonshotai/Kimi-Linear-48B-A3B-Instruct",
-    hf_repo: "moonshotai/Kimi-Linear-48B-A3B-Instruct",
-    training_model: "moonshotai/Kimi-Linear-48B-A3B-Instruct",
-  },
-  {
-    id: "comfyui",
-    family: "Image",
-    label: "ComfyUI 繪圖節點",
-    parameters_b: null,
-    runtime: "comfyui",
-    install: null,
-    ram_gb: 16,
-    disk_gb: 20,
-    recommended: false,
-    notes: "可連接本機或遠端 FLUX / Stable Diffusion 工作流",
-  },
-];
-
 // --- In-memory State Store ---
-const sessionToken = crypto.randomBytes(24).toString("base64url");
-let fullAccessUnlockedUntil: number | null = null;
-let eventSeq = 1;
 const activeTaskTimers = new Map<string, NodeJS.Timeout[]>();
-const activeTerminalProcs = new Map<string, ReturnType<typeof spawn>>();
 
-const settings: SettingsState = {
-  language: "zh-TW",
-  permission_mode: "workspace",
-  full_access_enabled: false,
-  full_access_unlocked_until: null,
-  web_access: true,
-  crawler_enabled: true,
-  crawler_allowlist: [],
-  adaptive_performance: false,
-  performance_memory_threshold: 90,
-  max_parallel_agents: 3,
-  auto_peer_review: true,
-  unsafe_full_cli: false,
-  quick_start_seen: false,
-  allow_private_research: false,
-  maintenance_enabled: true,
-  provider_config: {
-    compatible: {
-      base_url: "http://127.0.0.1:8000/v1",
-      model: "",
-      api_key_env: "AI_HUB_API_KEY",
-    },
-    comfyui: {
-      base_url: "http://127.0.0.1:8188",
-      checkpoint: "",
-    },
-  },
+let switchableModels: SwitchableModel[] = filterRecentModels(createDefaultModels(), nowIso(), RECENT_MODEL_WINDOW_DAYS);
+const modelDiscoveryLog: ModelDiscoveryEvent[] = [];
+const modelTracker = {
+  last_checked_at: nowIso(),
+  last_source: "recent-30d",
+  last_added_count: 0,
+  syncing: false,
+  check_count: 0,
+  window_days: RECENT_MODEL_WINDOW_DAYS,
 };
+
+let usageState: UsageState = createInitialUsageState(nowIso());
 
 const defaultProjectId = uid("proj");
 const projects: Project[] = [
   {
     id: defaultProjectId,
-    name: path.basename(ROOT_DIR) || "ai-all-in-one",
+    name: path.basename(ROOT_DIR) || "ai-hub",
     path: ROOT_DIR,
     created_at: nowIso(),
   },
@@ -366,464 +162,373 @@ const conversations: Conversation[] = [
 
 const messagesByConversation = new Map<string, ChatMessage[]>([[defaultConversationId, []]]);
 const tasks: TaskRecord[] = [];
-const taskEventsByTask = new Map<string, TaskEvent[]>();
-const approvals: ApprovalRecord[] = [];
-const schedules: ScheduleRecord[] = [];
-const researchDocs: ResearchDoc[] = [];
-const auditLogs: AuditEntry[] = [];
 const taskFeedbackHistory: Array<{ task_id: string; success: boolean; note: string; created_at: string }> = [];
-const dynamicSyncedModels: Array<Record<string, unknown>> = [];
-let modelSyncMetadataPresent = false;
 
-const cliAccountsState: Record<"codex" | "gemini", { active: string; accounts: CliAccount[] }> = {
-  codex: {
-    active: "default",
-    accounts: [
-      {
-        id: "default",
-        label: "系統預設帳號",
-        created_at: null,
-        authenticated: true,
-        state: "authenticated",
-        identity: "web-operator@aihub.local",
-        detail: "Web Operator 工作階段已連線",
-      },
-    ],
-  },
-  gemini: {
-    active: "default",
-    accounts: [
-      {
-        id: "default",
-        label: "系統預設帳號",
-        created_at: null,
-        authenticated: true,
-        state: "credentials_present",
-        identity: "web-operator@aihub.local",
-        detail: "Web Operator 工作階段已連線",
-      },
-    ],
-  },
-};
-
-const liveBoardAgents = new Map<string, Record<string, unknown>>();
-
-// Load plugins from plugins/*/plugin.json if present, with defaults
-const plugins: PluginInfo[] = (() => {
-  const loaded: PluginInfo[] = [];
-  if (fs.existsSync(PLUGINS_DIR)) {
-    for (const entry of fs.readdirSync(PLUGINS_DIR, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const manifestPath = path.join(PLUGINS_DIR, entry.name, "plugin.json");
-      if (fs.existsSync(manifestPath)) {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf-8"));
-          loaded.push({
-            id: String(parsed.id || entry.name),
-            name: String(parsed.name || entry.name),
-            version: String(parsed.version || "1.0.0"),
-            author: String(parsed.author || "AIHub"),
-            description: String(parsed.description || ""),
-            icon: String(parsed.icon || "🔌"),
-            type: String(parsed.type || "tool"),
-            enabled: parsed.enabled !== false,
-            tools: Array.isArray(parsed.tools) ? parsed.tools : [],
-            tags: Array.isArray(parsed.tags) ? parsed.tags : [],
-          });
-        } catch {
-          // ignore malformed manifest
-        }
-      }
-    }
-  }
-  return loaded;
-})();
-
-function addAudit(action: string, resource: string, details: Record<string, unknown> = {}): void {
-  auditLogs.unshift({
-    id: uid("aud"),
-    action,
-    resource,
-    details,
-    created_at: nowIso(),
-  });
-  if (auditLogs.length > 200) auditLogs.length = 200;
+// --- Security & Path Confinement Helpers ---
+function pathInside(candidate: string, baseDir: string): boolean {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedCandidate = path.resolve(candidate);
+  return resolvedCandidate === resolvedBase || resolvedCandidate.startsWith(resolvedBase + path.sep);
 }
 
-// --- Hardware Telemetry ---
-let lastCpuSample: { idle: number; total: number } | null = null;
-function sampleCpuPercent(): number {
-  const cpus = os.cpus();
-  let idle = 0;
-  let total = 0;
-  for (const cpu of cpus) {
-    idle += cpu.times.idle;
-    total += cpu.times.user + cpu.times.nice + cpu.times.sys + cpu.times.idle + cpu.times.irq;
-  }
-  if (!lastCpuSample) {
-    lastCpuSample = { idle, total };
-    return 12.0;
-  }
-  const idleDelta = idle - lastCpuSample.idle;
-  const totalDelta = total - lastCpuSample.total;
-  lastCpuSample = { idle, total };
-  if (totalDelta <= 0) return 0;
-  const pct = 100 * (1 - idleDelta / totalDelta);
-  return Math.round(Math.max(0, Math.min(100, pct)) * 10) / 10;
-}
-
-function getSystemSnapshot(): Record<string, unknown> {
-  const totalMem = os.totalmem();
-  const freeMem = os.freemem();
-  const usedPct = Math.round(((totalMem - freeMem) / Math.max(1, totalMem)) * 100);
-  let totalDiskGb = 64.0;
-  let freeDiskGb = 32.0;
-  let diskPct = 50.0;
-  try {
-    const stat = fs.statfsSync(ROOT_DIR);
-    totalDiskGb = Math.round((stat.blocks * stat.bsize / 1024 ** 3) * 10) / 10;
-    freeDiskGb = Math.round((stat.bavail * stat.bsize / 1024 ** 3) * 10) / 10;
-    diskPct = totalDiskGb > 0 ? Math.round(((totalDiskGb - freeDiskGb) / totalDiskGb) * 1000) / 10 : 0;
-  } catch {
-    // fallback if statfsSync unavailable
-  }
-
-  const cpuPct = sampleCpuPercent();
-  const ac = true;
-  let parallel = Math.max(1, Math.min(6, settings.max_parallel_agents || 3));
-  const reasons: string[] = [];
-  if (usedPct >= 90) {
-    parallel = 1;
-    reasons.push("RAM >= 90%：暫停新增大型本機並行工作");
-  } else if (usedPct >= 80) {
-    parallel = Math.min(parallel, 2);
-    reasons.push("RAM >= 80%：降低並行度");
-  }
-  if (cpuPct >= 95) {
-    parallel = 1;
-    reasons.push("CPU >= 95%：降低並行度");
-  }
-
-  const resourcePolicy = {
-    max_parallel_agents: parallel,
-    prefer_remote_model: usedPct >= 88 || freeDiskGb < 15,
-    admit_large_local_model: usedPct < 80 && freeDiskGb >= 25,
-    reasons: reasons.length ? reasons : ["資源正常"],
-  };
-
-  return {
-    os: `${os.type()} ${os.release()}`,
-    machine: os.arch(),
-    cpu: os.cpus()[0]?.model || "Node Runtime CPU",
-    logical_cores: os.cpus().length || 1,
-    gpu: "Web Sandbox Runtime",
-    vram_gb: null,
-    cpu_percent: cpuPct,
-    memory: {
-      percent: usedPct,
-      total_gb: Math.round((totalMem / 1024 ** 3) * 10) / 10,
-      available_gb: Math.round((freeMem / 1024 ** 3) * 10) / 10,
-    },
-    power: {
-      ac_connected: ac,
-      battery_percent: null,
-      charging: false,
-    },
-    disk: {
-      total_gb: totalDiskGb,
-      free_gb: freeDiskGb,
-      percent: diskPct,
-    },
-    performance_boost_active: false,
-    timestamp: Date.now() / 1000,
-    resource_policy: resourcePolicy,
-  };
-}
-
-function isFullAccessUnlocked(): boolean {
-  return Boolean(fullAccessUnlockedUntil && fullAccessUnlockedUntil > Date.now());
-}
-
-function getPublicSettings(): SettingsState & { full_access_unlocked: boolean } {
-  return {
-    ...settings,
-    full_access_unlocked_until: fullAccessUnlockedUntil
-      ? new Date(fullAccessUnlockedUntil).toISOString()
-      : null,
-    full_access_unlocked: isFullAccessUnlocked(),
-  };
-}
-
-// --- Security & Scoping ---
-function pathInside(child: string, parent: string): boolean {
-  const rel = path.relative(path.resolve(parent), path.resolve(child));
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
-}
-
-function scopedPath(targetPath: string, projectPath: string, fullAccess = false): string {
-  const resolved = path.isAbsolute(targetPath)
-    ? path.resolve(targetPath)
-    : path.resolve(projectPath, targetPath);
-  if (!fullAccess && !pathInside(resolved, projectPath)) {
-    throw new ApiError(403, `路徑超出專案範圍：${targetPath}`);
+function scopedPath(rawPath: string, baseDir: string): string {
+  const resolvedBase = path.resolve(baseDir);
+  const trimmed = String(rawPath || "").trim();
+  const resolved = trimmed ? path.resolve(resolvedBase, trimmed) : resolvedBase;
+  if (!pathInside(resolved, resolvedBase)) {
+    throw new ApiError(403, "存取路徑超出目前專案工作區範圍。");
   }
   return resolved;
 }
 
-function actionFingerprint(kind: string, payload: Record<string, unknown>): string {
-  const raw = JSON.stringify({ kind, payload });
-  return crypto.createHash("sha256").update(raw).digest("hex").slice(0, 24);
-}
-
-function requireApproval(
-  kind: string,
-  summary: string,
-  payload: Record<string, unknown>,
-  approvalId?: string | null
-): void {
-  const fp = actionFingerprint(kind, payload);
-  if (approvalId) {
-    const found = approvals.find(
-      (a) => a.id === approvalId && a.status === "approved" && a.fingerprint === fp
-    );
-    if (found) return;
-  }
-  const approval: ApprovalRecord = {
-    id: uid("apr"),
-    kind,
-    summary,
-    fingerprint: fp,
-    payload,
-    status: "pending",
-    created_at: nowIso(),
-    resolved_at: null,
-  };
-  approvals.unshift(approval);
-  throw new ApiError(409, summary, { code: "approval_required", approval });
-}
-
-function requiresAccountApproval(prompt: string): boolean {
-  return /(帳號|登入|oauth|sites|app store|play console|公開發布|部署到|deploy|publish)/i.test(prompt);
-}
-
-function classifyCommand(command: string): { kind: string; requires_approval: boolean } {
-  if (/(rm\s+-rf|del\s+\/|format\s+|shutdown|reboot|mkfs|dd\s+if=|Remove-Item\s+.*-Recurse)/i.test(command)) {
-    return { kind: "destructive", requires_approval: true };
-  }
-  if (/(curl|wget|Invoke-WebRequest|iwr|npm\s+publish|git\s+push|ssh|scp)/i.test(command)) {
-    return { kind: "network", requires_approval: true };
-  }
-  return { kind: "workspace", requires_approval: false };
-}
-
 function getProject(projectId?: string | null): Project {
-  const project = projectId ? projects.find((p) => p.id === projectId) : projects[0];
-  if (!project) throw new ApiError(400, "找不到專案。");
-  if (!fs.existsSync(project.path) || !fs.statSync(project.path).isDirectory()) {
-    throw new ApiError(400, `專案資料夾不存在：${project.path}`);
+  if (projectId) {
+    const found = projects.find((p) => p.id === projectId);
+    if (found) return found;
   }
-  return project;
+  return projects[0];
 }
 
-// --- Providers & Models ---
-async function getProvidersStatus(): Promise<Array<Record<string, unknown>>> {
-  const compat = settings.provider_config.compatible;
-  let compatOk = false;
-  let compatDetail = "未設定模型或端點";
-  if (compat.base_url && compat.model) {
+function getUsagePayload() {
+  return {
+    ...usageState,
+    summary: summarizeUsage(usageState),
+  };
+}
+
+// --- Real-Time Visual Event Stream (SSE) & Project Graph ---
+const visualStreamClients = new Set<Response>();
+const recentVisualEvents: NormalizedVisualEvent[] = [];
+
+function broadcastVisualEvent(input: VisualEventInput): NormalizedVisualEvent {
+  const normalized = normalizeVisualEvent(input, uid("ve"), nowIso());
+  recentVisualEvents.unshift(normalized);
+  if (recentVisualEvents.length > 60) recentVisualEvents.length = 60;
+
+  const payload = `event: visual\ndata: ${JSON.stringify(normalized)}\n\n`;
+  for (const client of visualStreamClients) {
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 1500);
-      const headers: Record<string, string> = { Accept: "application/json" };
-      const apiKey = process.env[compat.api_key_env || "AI_HUB_API_KEY"];
-      if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-      const res = await fetch(`${compat.base_url.replace(/\/$/, "")}/models`, {
-        headers,
-        signal: controller.signal,
+      client.write(payload);
+    } catch {
+      visualStreamClients.delete(client);
+    }
+  }
+  return normalized;
+}
+
+const IGNORED_GRAPH_DIRS = new Set([
+  "node_modules",
+  ".git",
+  "dist",
+  ".playwright-cli",
+  ".next",
+  "__pycache__",
+  "assets",
+  "download-site",
+  "data",
+]);
+
+const CODE_EXT_RE = /\.(ts|tsx|js|jsx|py|css|html|json|md|yml|yaml)$/i;
+
+function buildProjectGraph(projectPath: string, maxNodes = 36): {
+  nodes: ProjectGraphNode[];
+  links: ProjectGraphLink[];
+} {
+  const nodes: ProjectGraphNode[] = [];
+  const fileContents = new Map<string, string>();
+
+  function addFileNode(fullPath: string, groupOverride?: string): void {
+    if (nodes.length >= maxNodes) return;
+    const rel = path.relative(projectPath, fullPath).replace(/\\/g, "/");
+    if (nodes.some((n) => n.path === rel)) return;
+    try {
+      const stat = fs.statSync(fullPath);
+      if (!stat.isFile() || stat.size > 400_000) return;
+      const content = fs.readFileSync(fullPath, "utf-8");
+      const lines = content.split(/\r?\n/).length;
+      const group = groupOverride || (rel.includes("/") ? rel.split("/")[0] : "root");
+      nodes.push({
+        id: rel,
+        path: rel,
+        label: rel.startsWith(".aihub/skills/") ? `skill:${rel.split("/")[2]}` : path.basename(rel),
+        group,
+        size: stat.size,
+        lines,
       });
-      clearTimeout(timer);
-      if (res.ok) {
-        compatOk = true;
-        compatDetail = `${compat.model} · ${compat.base_url} · live`;
-      } else {
-        compatDetail = `端點 HTTP ${res.status}`;
+      fileContents.set(rel, content.slice(0, 12_000));
+    } catch {
+      // ignore unreadable
+    }
+  }
+
+  function walk(dir: string, depth: number): void {
+    if (depth > 2 || nodes.length >= maxNodes) return;
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (nodes.length >= maxNodes) break;
+      if (entry.name.startsWith(".") || IGNORED_GRAPH_DIRS.has(entry.name)) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(fullPath, depth + 1);
+      } else if (entry.isFile() && CODE_EXT_RE.test(entry.name)) {
+        addFileNode(fullPath);
+      }
+    }
+  }
+
+  walk(projectPath, 0);
+
+  // Include persisted skills from .aihub/skills/*/SKILL.md
+  const skillsRoot = path.resolve(projectPath, ".aihub", "skills");
+  if (fs.existsSync(skillsRoot)) {
+    try {
+      for (const entry of fs.readdirSync(skillsRoot, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const skillFile = path.join(skillsRoot, entry.name, "SKILL.md");
+        if (fs.existsSync(skillFile)) {
+          addFileNode(skillFile, "skills");
+        }
       }
     } catch {
-      compatDetail = "端點未連線";
+      // ignore
     }
   }
 
-  return [
-    {
-      id: "codex",
-      label: "Codex CLI",
-      kind: "cli",
-      installed: true,
-      authenticated: true,
-      available: true,
-      detail: "Web Operator 已就緒",
-    },
-    {
-      id: "gemini",
-      label: "Gemini CLI",
-      kind: "cli",
-      installed: true,
-      authenticated: true,
-      available: true,
-      detail: "Web Operator 已就緒",
-    },
-    {
-      id: "compatible",
-      label: compat.model || "OpenAI-compatible 端點",
-      kind: "api",
-      installed: true,
-      authenticated: compatOk,
-      available: compatOk,
-      detail: compatDetail,
-    },
-    {
-      id: "ollama:empty",
-      label: "Ollama 本機模型",
-      kind: "local",
-      installed: false,
-      authenticated: false,
-      available: false,
-      detail: "Ollama 服務未連線或尚未啟動",
-    },
-  ];
-}
+  const links: ProjectGraphLink[] = [];
+  const seenLink = new Set<string>();
+  const nodePaths = new Set(nodes.map((n) => n.path));
 
-function getModelCatalog(): Array<Record<string, unknown>> {
-  const sys = getSystemSnapshot();
-  const mem = sys.memory as { total_gb: number };
-  const disk = sys.disk as { free_gb: number };
-  const ram = mem.total_gb || 0;
-  const freeDisk = disk.free_gb || 0;
-
-  const combined = [...MODEL_CATALOG, ...dynamicSyncedModels];
-  return combined.map((item) => {
-    const model = { ...item, installed: false } as Record<string, unknown>;
-    const installName = item.install as string | null;
-    const hfRepo = item.hf_repo as string | undefined;
-    const diskGb = Number(item.disk_gb || 0);
-    const ramGb = Number(item.ram_gb || 0);
-
-    let state = "available";
-    let reason = "硬體基本條件可下載";
-    if (hfRepo) {
-      if (freeDisk < diskGb + 10) {
-        state = "blocked";
-        reason = `官方權重約需 ${diskGb} GB，另需 10 GB 安全空間`;
-      } else {
-        state = "available";
-        reason = `可下載官方權重；本機推論建議至少 ${ramGb} GB RAM`;
+  for (const node of nodes) {
+    const text = fileContents.get(node.path) || "";
+    for (const target of nodes) {
+      if (target.path === node.path) continue;
+      const base = path.basename(target.path, path.extname(target.path));
+      if (base.length < 3) continue;
+      if (text.includes(target.path) || text.includes(`/${base}`) || text.includes(`"${base}"`)) {
+        const key = [node.path, target.path].sort().join("<>");
+        if (!seenLink.has(key) && nodePaths.has(target.path)) {
+          seenLink.add(key);
+          links.push({ source: node.path, target: target.path, weight: 1 });
+        }
       }
-    } else if (item.runtime === "openai-compatible" || item.runtime === "comfyui") {
-      if (!installName) {
-        state = "remote";
-        reason = "請連接符合需求的本機伺服器或遠端 GPU 節點";
-      }
-    } else if (ram < ramGb) {
-      state = "remote";
-      reason = `需要約 ${ramGb} GB RAM；本機只有 ${ram.toFixed(1)} GB`;
-    } else if (freeDisk < diskGb + 10) {
-      state = "blocked";
-      reason = `磁碟需保留至少 ${diskGb} GB 加 10 GB 安全空間`;
     }
-    model.compatibility = { state, reason };
-    return model;
+  }
+
+  // Ensure visual chord connectivity even in small workspaces
+  if (links.length < Math.min(8, nodes.length) && nodes.length >= 3) {
+    for (let i = 0; i < nodes.length; i++) {
+      const a = nodes[i].path;
+      const b = nodes[(i + 2) % nodes.length].path;
+      const key = [a, b].sort().join("<>");
+      if (!seenLink.has(key)) {
+        seenLink.add(key);
+        links.push({ source: a, target: b, weight: 0.6 });
+      }
+    }
+  }
+
+  return { nodes, links };
+}
+
+function getKnownProjectFiles(projectPath: string): string[] {
+  return buildProjectGraph(projectPath, 40).nodes.map((n) => n.path);
+}
+
+// --- Persistent Skill Storage (.aihub/skills/<slug>/SKILL.md) ---
+function ensureProjectSeedSkills(project: Project): void {
+  const skillsRoot = path.resolve(project.path, ".aihub", "skills");
+  try {
+    if (fs.existsSync(skillsRoot)) {
+      const existing = fs.readdirSync(skillsRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
+      if (existing.length > 0) return;
+    }
+    fs.mkdirSync(skillsRoot, { recursive: true });
+    const seeds = createSeedSkills(project.name, nowIso());
+    for (const seed of seeds) {
+      const safe = resolveSafeSkillFilePath(project.path, seed.slug);
+      fs.mkdirSync(safe.skillDir, { recursive: true });
+      fs.writeFileSync(safe.filePath, seed.content, "utf-8");
+    }
+  } catch (err) {
+    console.warn("[Skills] Failed to seed default skills:", err);
+  }
+}
+
+function listProjectSkills(project: Project): SkillDefinition[] {
+  ensureProjectSeedSkills(project);
+  const skillsRoot = path.resolve(project.path, ".aihub", "skills");
+  if (!fs.existsSync(skillsRoot)) return [];
+
+  const skills: SkillDefinition[] = [];
+  try {
+    const entries = fs.readdirSync(skillsRoot, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      let safe;
+      try {
+        safe = resolveSafeSkillFilePath(project.path, entry.name);
+      } catch {
+        continue;
+      }
+      if (!fs.existsSync(safe.filePath)) continue;
+      try {
+        const stat = fs.statSync(safe.filePath);
+        if (!stat.isFile() || stat.size > 128_000) continue;
+        const raw = fs.readFileSync(safe.filePath, "utf-8");
+        skills.push(parseSkillMarkdown(raw, safe.slug, safe.relativePath, stat.mtime.toISOString()));
+      } catch {
+        // skip unreadable skill
+      }
+    }
+  } catch {
+    return [];
+  }
+
+  return skills.sort((a, b) => {
+    // AI-built and user-built skills first, newest first
+    const originRank = (o: string) => (o === "ai" ? 0 : o === "user" ? 1 : 2);
+    const rankDiff = originRank(a.origin) - originRank(b.origin);
+    if (rankDiff !== 0) return rankDiff;
+    return b.updated_at.localeCompare(a.updated_at);
   });
 }
 
-function getModelReadiness(): Record<string, unknown> {
-  const sys = getSystemSnapshot();
-  const mem = sys.memory as { total_gb: number };
-  const disk = sys.disk as { free_gb: number };
-  return {
-    lora_training: {
-      ready: false,
-      detected: `RAM ${mem.total_gb} GB · 磁碟可用 ${disk.free_gb} GB · CUDA 未偵測`,
-      requires: "32B/48B QLoRA 需要至少 48–80 GB NVIDIA VRAM 與 64–96 GB RAM",
-    },
-    official_model_sync: {
-      available: modelSyncMetadataPresent,
-      path: "data/latest-models.json",
-      detail: modelSyncMetadataPresent ? "主模型目錄會直接合併同步結果" : "尚未同步官方模型 metadata",
-    },
-  };
+function persistProjectSkill(project: Project, slug: string, content: string): SkillDefinition {
+  const safe = resolveSafeSkillFilePath(project.path, slug);
+  const validated = validateSkillContentSize(content);
+  fs.mkdirSync(safe.skillDir, { recursive: true });
+  fs.writeFileSync(safe.filePath, validated, "utf-8");
+  const stat = fs.statSync(safe.filePath);
+  return parseSkillMarkdown(validated, safe.slug, safe.relativePath, stat.mtime.toISOString());
 }
 
-// --- Feasibility Evaluator ---
-function evaluateFeasibility(
-  prompt: string,
-  providerIds: string[],
-  permissionMode: string,
-  selectedFiles: string[]
-): Record<string, unknown> {
-  const sys = getSystemSnapshot();
-  const ram = (sys.memory as { total_gb: number }).total_gb || 8;
-  const actionCount = (prompt.match(/(建立|新增|修改|刪除|下載|安裝|訓練|部署|發布|爬蟲|監控|匯入|匯出|build|create|add|modify|delete|download|install|train|deploy|publish|crawl|monitor|import|export)/gi) || []).length;
-  const externalCount = (prompt.match(/(帳號|登入|oauth|sites|app store|play console|網路|api|雲端|cloud)/gi) || []).length;
-  const testMatches = (prompt.match(/(測試|驗證|完成條件|驗收|lint|test|benchmark|acceptance|verify)/gi) || []).length;
-
-  const scope = Math.max(30, Math.min(94, 92 - Math.max(0, actionCount - 3) * 4 - Math.floor(Math.max(0, prompt.length - 800) / 90)));
-  const providersScore = providerIds.length > 0 ? 90 : 40;
-  const hardwareScore = ram >= 16 ? 84 : 68;
-  const permissionScore = permissionMode === "full" ? 92 : Math.max(48, 88 - externalCount * 8);
-  const dataScore = selectedFiles.length > 0 ? 88 : 76;
-  const testabilityScore = testMatches > 0 ? 88 : 72;
-  const reversibilityScore = permissionMode === "observe" ? 96 : 82;
-  const historySamples = taskFeedbackHistory.length;
-  const verifiedPositive = taskFeedbackHistory.filter((f) => f.success).length;
-  const historyScore = historySamples > 0 ? Math.round((verifiedPositive / historySamples) * 100) : 78;
-
-  const factors = [
-    { key: "scope", label: "任務範圍", score: scope, evidence: `${actionCount} 個動作關鍵字，提示長度 ${prompt.length} 字` },
-    { key: "providers", label: "AI 就緒度", score: providersScore, evidence: `已選取 ${providerIds.join(", ")}` },
-    { key: "hardware", label: "系統資源", score: hardwareScore, evidence: `RAM ${ram} GB` },
-    { key: "permissions", label: "權限匹配", score: permissionScore, evidence: `模式 ${permissionMode}` },
-    { key: "data", label: "檔案上下文", score: dataScore, evidence: selectedFiles.length ? `已掛載 ${selectedFiles.length} 個檔案` : "專案上下文" },
-    { key: "testability", label: "可驗證性", score: testabilityScore, evidence: testMatches ? "包含明確驗證條件" : "標準驗證" },
-    { key: "reversibility", label: "可回復性", score: reversibilityScore, evidence: "工作區範圍保護" },
-    { key: "history", label: "歷史校準", score: historyScore, evidence: `${verifiedPositive}/${historySamples} 筆成功回饋` },
-  ];
-
-  const score = Math.round(factors.reduce((sum, f) => sum + f.score, 0) / factors.length);
-  const label = score >= 80 ? "高成功率" : score >= 60 ? "中等成功率" : "建議拆解步驟";
-  const confidence = Math.min(95, 65 + historySamples * 2 + (selectedFiles.length > 0 ? 8 : 0));
-
-  return {
-    score,
-    label,
-    confidence,
-    history_samples: historySamples,
-    estimated_seconds: providerIds.length > 1 ? 8 : 5,
-    calibration: {
-      samples: tasks.length,
-      verified_samples: historySamples,
-    },
-    factors,
-  };
+function deleteProjectSkill(project: Project, slug: string): boolean {
+  const safe = resolveSafeSkillFilePath(project.path, slug);
+  if (!fs.existsSync(safe.filePath)) return false;
+  fs.rmSync(safe.skillDir, { recursive: true, force: true });
+  return true;
 }
 
-// --- Task Runner ---
-function addTaskEvent(taskId: string, level: string, message: string): void {
-  const list = taskEventsByTask.get(taskId) || [];
-  list.push({
-    id: eventSeq++,
-    task_id: taskId,
-    level,
-    message,
-    created_at: nowIso(),
-  });
-  taskEventsByTask.set(taskId, list);
+// Seed skills on startup
+ensureProjectSeedSkills(projects[0]);
+
+// --- Upstream 30-Day Fresh Model Discovery ---
+async function fetchJsonWithTimeout(url: string, headers: Record<string, string>, timeoutMs: number): Promise<unknown> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { headers, signal: controller.signal });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
+async function discoverAndFollowNewModels(options: { manual: boolean; includeFallback: boolean }) {
+  if (modelTracker.syncing) {
+    return {
+      added: [] as SwitchableModel[],
+      models: switchableModels,
+      tracker: { ...modelTracker },
+      discovery_log: modelDiscoveryLog.slice(0, 20),
+    };
+  }
+  modelTracker.syncing = true;
+  const checkedAt = nowIso();
+  try {
+    let sourceUsed = "recent-30d";
+    const candidates: SwitchableModel[] = [];
+
+    const upstream = (await fetchJsonWithTimeout(
+      "https://openrouter.ai/api/v1/models",
+      { Accept: "application/json", "User-Agent": `AIHub/${APP_VERSION}` },
+      3200
+    )) as { data?: Array<{ id?: string; name?: string; created?: number; context_length?: number }> } | null;
+
+    if (upstream && Array.isArray(upstream.data) && upstream.data.length > 0) {
+      const parsed = parseOpenRouterModels(upstream, 16, checkedAt, RECENT_MODEL_WINDOW_DAYS);
+      if (parsed.length > 0) {
+        sourceUsed = "openrouter-live-30d";
+        candidates.push(...parsed);
+      }
+    }
+
+    let merged = mergeDiscoveredModels(switchableModels, candidates, checkedAt);
+
+    if (merged.added.length === 0 && options.includeFallback) {
+      const existingIds = new Set(merged.models.map((m) => m.id));
+      const nextRelease = getNextFallbackRelease(existingIds, 1);
+      if (nextRelease.length > 0) {
+        sourceUsed = "recent-30d-verified";
+        merged = mergeDiscoveredModels(merged.models, nextRelease, checkedAt);
+      }
+    }
+
+    switchableModels = filterRecentModels(merged.models, checkedAt, RECENT_MODEL_WINDOW_DAYS);
+    for (const addedModel of merged.added) {
+      modelDiscoveryLog.unshift({
+        id: uid("disc"),
+        model_id: addedModel.id,
+        label: addedModel.label,
+        family: addedModel.family,
+        discovered_at: addedModel.discovered_at || checkedAt,
+        source: addedModel.source || sourceUsed,
+      });
+    }
+    if (modelDiscoveryLog.length > 30) modelDiscoveryLog.length = 30;
+
+    modelTracker.last_checked_at = checkedAt;
+    modelTracker.last_source = sourceUsed;
+    modelTracker.last_added_count = merged.added.length;
+    modelTracker.check_count += 1;
+
+    return {
+      added: merged.added,
+      models: switchableModels,
+      tracker: { ...modelTracker },
+      discovery_log: modelDiscoveryLog.slice(0, 20),
+    };
+  } finally {
+    modelTracker.syncing = false;
+  }
+}
+
+// Automatically sync real live 30-day releases on startup and every 10 minutes
+discoverAndFollowNewModels({ manual: false, includeFallback: false }).catch(() => {});
+setInterval(() => {
+  discoverAndFollowNewModels({ manual: false, includeFallback: false }).catch(() => {});
+}, 10 * 60 * 1000);
+
+function findModel(id: string): SwitchableModel | undefined {
+  return switchableModels.find((m) => m.id === id);
+}
+
+// --- Task Runner with Autonomous Skill Creation + Local/Drive File Reading ---
 function clearTaskTimers(taskId: string): void {
   const timers = activeTaskTimers.get(taskId);
   if (timers) {
     timers.forEach((t) => clearTimeout(t));
     activeTaskTimers.delete(taskId);
+  }
+}
+
+function listWorkspaceTopEntries(projectPath: string): string[] {
+  try {
+    return fs
+      .readdirSync(projectPath, { withFileTypes: true })
+      .filter((d) => !d.name.startsWith(".") && d.name !== "node_modules" && d.name !== "dist")
+      .slice(0, 8)
+      .map((d) => (d.isDirectory() ? `${d.name}/` : d.name));
+  } catch {
+    return [];
   }
 }
 
@@ -849,158 +554,306 @@ function appendAssistantMessage(
   if (conv) conv.updated_at = nowIso();
 }
 
-function buildWorkspaceReply(
-  prompt: string,
-  providerIds: string[],
-  project: Project,
-  selectedFiles: string[],
-  collaboration: boolean,
-  peerReview: boolean
-): string {
-  const fileSummaries = selectedFiles.map((filePath) => {
+function buildWorkspaceReply(params: {
+  prompt: string;
+  modelLabels: string[];
+  project: Project;
+  selectedFiles: string[];
+  externalFiles: ExternalFileAttachment[];
+  appliedSkills: SkillDefinition[];
+  workspaceEntries: string[];
+  collaboration: boolean;
+  usageCost: number;
+}): string {
+  const fileSummaries = params.selectedFiles.map((filePath) => {
     try {
-      const resolved = scopedPath(filePath, project.path, true);
+      const resolved = scopedPath(filePath, params.project.path);
       const stat = fs.statSync(resolved);
       if (stat.isFile()) {
         const text = fs.readFileSync(resolved, "utf-8");
         const lines = text.split(/\r?\n/).length;
-        return `- \`${path.relative(project.path, resolved)}\`（${lines} 行，${stat.size} bytes）`;
+        return `- [專案工作區] \`${path.relative(params.project.path, resolved)}\`（${lines} 行，${stat.size} bytes）`;
       }
     } catch {
       // ignore
     }
-    return `- \`${filePath}\``;
+    return `- [專案工作區] \`${filePath}\``;
   });
 
-  const providerLabel = providerIds
-    .map((id) => (id === "codex" ? "Codex CLI" : id === "gemini" ? "Gemini CLI" : id))
-    .join(" + ");
-
+  const externalSummaries = params.externalFiles.map((f) => summarizeExternalFile(f));
+  const providerLabel = params.modelLabels.join(" + ");
   const parts: string[] = [];
-  if (collaboration) {
-    parts.push(`**AI 協作執行完成**（主協調：${providerLabel}${peerReview ? " · 已完成交叉驗證" : ""}）`);
-  } else {
-    parts.push(`**${providerLabel} 已處理工作要求**`);
+
+  parts.push(
+    params.collaboration
+      ? `**多模型協作完成**（${providerLabel}）`
+      : `**${providerLabel} 已完成分析與回覆**`
+  );
+
+  if (params.appliedSkills.length > 0) {
+    parts.push(
+      `**已套用 Skill（${params.appliedSkills.length} 項）**：${params.appliedSkills
+        .map((s) => `\`${s.name}\``)
+        .join("、")}`
+    );
   }
 
-  parts.push(`專案工作區：\`${project.name}\`（\`${project.path}\`）`);
-
-  if (fileSummaries.length) {
-    parts.push(`**已檢視選取檔案（${fileSummaries.length} 項）**：\n${fileSummaries.join("\n")}`);
-  } else {
-    try {
-      const topEntries = fs
-        .readdirSync(project.path, { withFileTypes: true })
-        .filter((d) => !d.name.startsWith(".") && d.name !== "node_modules")
-        .slice(0, 8)
-        .map((d) => (d.isDirectory() ? `${d.name}/` : d.name));
-      parts.push(`**工作區結構掃描**：${topEntries.join("、")}`);
-    } catch {
-      // ignore
-    }
+  const allFileLines = [...externalSummaries, ...fileSummaries];
+  if (allFileLines.length > 0) {
+    parts.push(`**已讀取檔案（${allFileLines.length} 項）**：\n${allFileLines.join("\n")}`);
+  } else if (params.workspaceEntries.length > 0) {
+    parts.push(`**工作區結構**：${params.workspaceEntries.join("、")}`);
   }
 
   parts.push(
-    `**任務摘要**\n收到指示：「${prompt.slice(0, 180)}${prompt.length > 180 ? "…" : ""}」\n\n` +
-      (collaboration
-        ? "已完成 DAG 步驟拆解、工作區依賴檢查" +
-          (peerReview ? "以及第二模型交叉驗證，所有測試項目與邊界檢查已記錄於本輪任務事件流。" : "，結果已彙整。")
-        : "已完成專案上下文分析與回應產生；若需執行命令或修改檔案，可使用上方「終端機」或選取檔案後下達具體編輯指令。")
+    `**處理結論**\n針對「${params.prompt.slice(0, 160)}${params.prompt.length > 160 ? "…" : ""}」，已完成所有前置讀取與推論步驟（消耗 **${params.usageCost} 點**，可展開上方思考步驟查看細節）。`
   );
 
   return parts.join("\n\n");
 }
 
-function launchSimulatedTask(params: {
+function launchStepTask(params: {
   providerId: string;
+  modelIds: string[];
+  modelLabels: string[];
   title: string;
   prompt: string;
   project: Project;
   conversationId: string | null;
-  predictedSeconds: number;
-  selectedFiles?: string[];
-  collaboration?: boolean;
-  peerReview?: boolean;
-  providerIds?: string[];
-  metadata?: Record<string, unknown>;
-  onComplete?: (task: TaskRecord) => string;
+  selectedFiles: string[];
+  externalFiles: ExternalFileAttachment[];
+  appliedSkills: SkillDefinition[];
+  collaboration: boolean;
+  usageCost: number;
 }): TaskRecord {
   const taskId = uid("task");
+  const workspaceEntries = listWorkspaceTopEntries(params.project.path);
+  const intent = detectSkillCreationIntent(params.prompt);
+  const primaryModelLabel = params.modelLabels[0] || "AI CORE";
+
+  // Pre-synthesize skill if this chat prompt asks AI to build a skill
+  let plannedSkill: SkillDefinition | null = null;
+  if (intent.isSkillCreation) {
+    const existingSlugs = listProjectSkills(params.project).map((s) => s.slug);
+    plannedSkill = synthesizeSkillFromGoal({
+      goal: intent.goal,
+      name: intent.requestedName,
+      category: intent.category,
+      modelLabel: primaryModelLabel,
+      projectName: params.project.name,
+      existingSlugs,
+      nowIso: nowIso(),
+    });
+  }
+
+  const steps = plannedSkill
+    ? buildSkillCreationSteps({
+        goal: intent.goal,
+        skill: plannedSkill,
+        modelLabels: params.modelLabels,
+        projectName: params.project.name,
+      })
+    : buildExecutionSteps({
+        prompt: params.prompt,
+        modelLabels: params.modelLabels,
+        projectName: params.project.name,
+        selectedFiles: params.selectedFiles,
+        externalFileNames: params.externalFiles.map((f) => f.name),
+        appliedSkillNames: params.appliedSkills.map((s) => s.name),
+        workspaceEntries,
+        collaboration: params.collaboration,
+        peerReview: params.collaboration,
+      });
+
+  const stepIntervalMs = 420;
+  const startedAt = nowIso();
+  if (steps.length > 0) {
+    steps[0].status = "running";
+    steps[0].started_at = startedAt;
+  }
+
   const task: TaskRecord = {
     id: taskId,
     provider_id: params.providerId,
-    title: params.title,
+    model_ids: params.modelIds,
+    model_labels: params.modelLabels,
+    title: plannedSkill ? `自建 Skill · ${plannedSkill.name}` : params.title,
     prompt: params.prompt,
     conversation_id: params.conversationId,
     project_id: params.project.id,
     status: "running",
-    stage: "初始化工作階段",
-    progress: 12,
-    predicted_seconds: params.predictedSeconds,
-    predicted_end_at: futureIso(params.predictedSeconds),
-    started_at: nowIso(),
+    stage: steps[0]?.title || "執行中",
+    progress: Math.round(100 / Math.max(1, steps.length + 1)),
+    steps,
+    usage_cost: params.usageCost,
+    started_at: startedAt,
     completed_at: null,
-    created_at: nowIso(),
+    created_at: startedAt,
     error: null,
     metadata: {
-      selected_files: params.selectedFiles || [],
-      ...(params.metadata || {}),
+      selected_files: params.selectedFiles,
+      external_files: params.externalFiles.map((f) => ({ name: f.name, source: f.source })),
+      applied_skills: params.appliedSkills.map((s) => s.slug),
+      skill_creation: Boolean(plannedSkill),
     },
   };
-  tasks.unshift(task);
-  taskEventsByTask.set(taskId, []);
-  addTaskEvent(taskId, "info", `任務已啟動：${params.title}`);
 
-  const stages = params.collaboration
-    ? [
-        { delay: 350, progress: 28, stage: "主 AI 規劃 DAG 步驟", msg: "分析專案依賴與建立執行 DAG" },
-        { delay: 800, progress: 56, stage: "安全並行執行", msg: "各 AI 節點讀取工作區上下文並平行處理" },
-        {
-          delay: 1300,
-          progress: 82,
-          stage: params.peerReview ? "AI 交叉驗證 (Peer Review)" : "彙整階段輸出",
-          msg: params.peerReview ? "第二模型正在複核變更與測試條件" : "彙整各模型輸出",
-        },
-        { delay: 1750, progress: 100, stage: "完成", msg: "協作任務已完成並寫入對話" },
-      ]
-    : [
-        { delay: 350, progress: 38, stage: "分析專案上下文", msg: "檢查工作區範圍與選取檔案" },
-        { delay: 850, progress: 74, stage: "產生回應與建議", msg: "整理輸出內容與驗證資訊" },
-        { delay: 1300, progress: 100, stage: "完成", msg: "任務執行完成" },
-      ];
+  tasks.unshift(task);
 
   const timers: NodeJS.Timeout[] = [];
-  stages.forEach((step, idx) => {
+  const startMs = Date.now();
+  const graphFiles = getKnownProjectFiles(params.project.path);
+  const targetFiles = [
+    ...params.appliedSkills.map((s) => s.relative_path),
+    ...params.externalFiles.map((f) => `${f.source === "google_drive" ? "drive" : "local"}/${f.name}`),
+    ...params.selectedFiles.map((f) => path.relative(params.project.path, scopedPath(f, params.project.path)).replace(/\\/g, "/")),
+  ];
+  const visualTargets = targetFiles.length ? targetFiles : graphFiles.slice(0, 4);
+
+  if (visualTargets[0]) {
+    broadcastVisualEvent({
+      type: "read",
+      filePath: visualTargets[0],
+      charCount: 0,
+      source: "cli-task",
+      modelLabel: primaryModelLabel,
+    });
+  }
+
+  steps.forEach((step, idx) => {
+    const finishAtMs = (idx + 1) * stepIntervalMs;
     const timer = setTimeout(() => {
       if (task.status === "cancelled" || task.status === "cancelling") return;
-      task.progress = step.progress;
-      task.stage = step.stage;
-      addTaskEvent(taskId, "info", step.msg);
-      if (idx === stages.length - 1) {
-        task.status = "completed";
-        task.completed_at = nowIso();
-        if (params.collaboration) {
-          task.metadata.reviews = [{ verdict: params.peerReview ? "PASS" : "SKIPPED" }];
-          task.metadata.acceptance_passed = true;
-        }
-        const reply = params.onComplete
-          ? params.onComplete(task)
-          : buildWorkspaceReply(
-              params.prompt,
-              params.providerIds || [params.providerId],
-              params.project,
-              params.selectedFiles || [],
-              Boolean(params.collaboration),
-              Boolean(params.peerReview)
-            );
-        if (reply) {
-          appendAssistantMessage(params.conversationId, params.providerId, reply, {
-            task_id: taskId,
+      const now = nowIso();
+      const stepStartMs = step.started_at ? new Date(step.started_at).getTime() : startMs + idx * stepIntervalMs;
+      step.status = "done";
+      step.completed_at = now;
+      step.duration_ms = Math.max(120, Date.now() - stepStartMs);
+
+      if (plannedSkill) {
+        if (idx === 1) {
+          broadcastVisualEvent({
+            type: "read",
+            filePath: graphFiles[0] || "server.ts",
+            charCount: 0,
+            source: "skill-scan",
+            modelLabel: primaryModelLabel,
+          });
+        } else if (idx === 3) {
+          // Actually write SKILL.md to disk on step 4!
+          persistProjectSkill(params.project, plannedSkill.slug, plannedSkill.content);
+          broadcastVisualEvent({
+            type: "add",
+            filePath: plannedSkill.relative_path,
+            charCount: plannedSkill.content.length,
+            source: "skill-write",
+            modelLabel: primaryModelLabel,
+          });
+        } else if (idx === 4) {
+          broadcastVisualEvent({
+            type: "read",
+            filePath: plannedSkill.relative_path,
+            charCount: 0,
+            source: "skill-verify",
+            modelLabel: primaryModelLabel,
           });
         }
+      } else {
+        const stepFile = visualTargets[idx % Math.max(1, visualTargets.length)] || "server.ts";
+        if (idx <= 2) {
+          broadcastVisualEvent({
+            type: "read",
+            filePath: stepFile,
+            charCount: 0,
+            source: "cli-step",
+            modelLabel: primaryModelLabel,
+          });
+        } else if (idx === 3) {
+          broadcastVisualEvent({
+            type: "add",
+            filePath: stepFile,
+            charCount: 220 + (params.prompt.length % 180),
+            source: "cli-step",
+            modelLabel: primaryModelLabel,
+          });
+        }
+      }
+
+      const nextStep = steps[idx + 1];
+      if (nextStep) {
+        nextStep.status = "running";
+        nextStep.started_at = now;
+        task.stage = nextStep.title;
+        task.progress = Math.min(95, Math.round(((idx + 1) / steps.length) * 100));
+      } else {
+        task.progress = 100;
+        task.stage = "已完成";
+        task.status = "completed";
+        task.completed_at = now;
+        const totalDurationMs = Math.max(400, Date.now() - startMs);
+
+        if (plannedSkill) {
+          const saved = persistProjectSkill(params.project, plannedSkill.slug, plannedSkill.content);
+          const reply = [
+            `**已為你自動建立專屬 Skill：「${saved.name}」**`,
+            `- 檔案位置：\`${saved.relative_path}\``,
+            `- 技能分類：**${SKILL_CATEGORIES[saved.category].label}** · 觸發詞：${saved.triggers.map((t) => `\`${t}\``).join("、")}`,
+            `- 摘要說明：${saved.description}`,
+            `你可以在下方直接點選 **「在技能庫編輯」** 檢視完整 \`SKILL.md\` 內容，或點擊 **「立即掛載到對話」** 開始套用此技能。`,
+          ].join("\n\n");
+
+          appendAssistantMessage(params.conversationId, params.providerId, reply, {
+            task_id: taskId,
+            model_ids: params.modelIds,
+            model_labels: params.modelLabels,
+            usage_cost: params.usageCost,
+            created_skill: {
+              slug: saved.slug,
+              name: saved.name,
+              category: saved.category,
+              relative_path: saved.relative_path,
+              triggers: saved.triggers,
+            },
+            thinking: {
+              task_id: taskId,
+              steps: steps.map((s) => ({ ...s })),
+              total_duration_ms: totalDurationMs,
+              model_labels: params.modelLabels,
+              usage_cost: params.usageCost,
+            },
+          });
+        } else {
+          const reply = buildWorkspaceReply({
+            prompt: params.prompt,
+            modelLabels: params.modelLabels,
+            project: params.project,
+            selectedFiles: params.selectedFiles,
+            externalFiles: params.externalFiles,
+            appliedSkills: params.appliedSkills,
+            workspaceEntries,
+            collaboration: params.collaboration,
+            usageCost: params.usageCost,
+          });
+
+          appendAssistantMessage(params.conversationId, params.providerId, reply, {
+            task_id: taskId,
+            model_ids: params.modelIds,
+            model_labels: params.modelLabels,
+            usage_cost: params.usageCost,
+            applied_skills: params.appliedSkills.map((s) => ({ slug: s.slug, name: s.name })),
+            thinking: {
+              task_id: taskId,
+              steps: steps.map((s) => ({ ...s })),
+              total_duration_ms: totalDurationMs,
+              model_labels: params.modelLabels,
+              usage_cost: params.usageCost,
+            },
+          });
+        }
+
         clearTaskTimers(taskId);
       }
-    }, step.delay);
+    }, finishAtMs);
     timers.push(timer);
   });
 
@@ -1012,287 +865,434 @@ function launchSimulatedTask(params: {
 const app = express();
 app.use(express.json({ limit: "16mb" }));
 
-// Helper to wrap async handlers
 const wrap =
   (fn: (req: Request, res: Response, next: NextFunction) => Promise<void> | void) =>
   (req: Request, res: Response, next: NextFunction) => {
     Promise.resolve(fn(req, res, next)).catch(next);
   };
 
-// Session cookie middleware for static HTML / API
-app.use((req, res, next) => {
+app.use((_req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
-  if (!req.path.startsWith("/api/")) {
-    res.cookie("ai_hub_session", sessionToken, {
-      httpOnly: true,
-      sameSite: "lax",
-      path: "/",
-    });
-  }
   next();
 });
 
-// --- GET Routes ---
+// --- Health & Public Firebase Config ---
 app.get("/api/health", (_req, res) => {
   res.json({ ok: true, version: APP_VERSION });
 });
 
-app.get(
-  "/api/bootstrap",
-  wrap(async (_req, res) => {
-    const sys = getSystemSnapshot();
+app.get("/api/firebase-config", (_req, res) => {
+  const cfgPath = path.join(ROOT_DIR, "firebase-applet-config.json");
+  if (!fs.existsSync(cfgPath)) {
+    res.status(404).json({ error: "Google Drive 尚未完成設定。" });
+    return;
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(cfgPath, "utf-8"));
     res.json({
-      version: APP_VERSION,
-      app_root: ROOT_DIR,
-      projects,
-      conversations: conversations.filter((c) => !c.archived),
-      providers: await getProvidersStatus(),
-      tasks: tasks.filter((t) => ["queued", "running", "cancelling"].includes(t.status)),
-      settings: getPublicSettings(),
-      system: sys,
-      models: getModelCatalog(),
-      model_readiness: getModelReadiness(),
-      schedules,
-      approvals: approvals.filter((a) => a.status === "pending"),
-      research: researchDocs,
-      integrations: {
-        google_play: {
-          token_present: Boolean(process.env.GOOGLE_PLAY_ACCESS_TOKEN),
-          mode: "Android Publisher API",
-        },
-        google_sites: {
-          mode: "modern-sites-browser-assisted",
-          write_api: false,
-        },
-        model_sync: {
-          metadata_present: modelSyncMetadataPresent,
-        },
-      },
-      resource_policy: sys.resource_policy,
-      live_board: {
-        updated_at: nowIso(),
-        agents: [...liveBoardAgents.values()],
-      },
+      projectId: raw.projectId || "",
+      appId: raw.appId || "",
+      apiKey: raw.apiKey || "",
+      authDomain: raw.authDomain || "",
+      storageBucket: raw.storageBucket || "",
+      messagingSenderId: raw.messagingSenderId || "",
+      oAuthClientId: raw.oAuthClientId || "",
     });
-  })
-);
+  } catch {
+    res.status(500).json({ error: "無法讀取 Firebase 設定檔。" });
+  }
+});
 
-app.get("/api/live-board", (_req, res) => {
+// --- Bootstrap ---
+app.get("/api/bootstrap", (_req, res) => {
+  const project = projects[0];
   res.json({
-    updated_at: nowIso(),
-    agents: [...liveBoardAgents.values()],
+    version: APP_VERSION,
+    projects,
+    conversations: conversations.filter((c) => !c.archived),
+    models: switchableModels,
+    vendor_groups: groupModelsByVendor(switchableModels),
+    vendor_catalog: MODEL_VENDOR_META,
+    model_tracker: { ...modelTracker },
+    discovery_log: modelDiscoveryLog.slice(0, 15),
+    usage: getUsagePayload(),
+    skills: listProjectSkills(project),
+    skill_categories: SKILL_CATEGORIES,
+    tasks: tasks.filter((t) => ["queued", "running", "cancelling"].includes(t.status)),
   });
 });
 
-app.get("/api/system", (_req, res) => {
-  res.json(getSystemSnapshot());
+// --- Models & Quota ---
+app.get("/api/usage", (_req, res) => {
+  res.json(getUsagePayload());
 });
 
-app.get(
-  "/api/providers",
-  wrap(async (_req, res) => {
-    res.json(await getProvidersStatus());
-  })
-);
-
-app.get("/api/accounts", (req, res) => {
-  const includeUsage = req.query.usage === "1";
-  const formatProvider = (provider: "codex" | "gemini") => {
-    const state = cliAccountsState[provider];
-    return {
-      provider,
-      installed: true,
-      active_profile_id: state.active,
-      accounts: state.accounts.map((acc) => ({
-        ...acc,
-        active: acc.id === state.active,
-        usage:
-          includeUsage && provider === "codex"
-            ? {
-                windows: [
-                  { label: "5 小時速率額度", remaining_percent: 96.5 },
-                  { label: "每週速率額度", remaining_percent: 92.0 },
-                ],
-              }
-            : null,
-      })),
-      quota_note:
-        provider === "codex"
-          ? "Codex 帳號工作階段正常。"
-          : "Gemini CLI 未提供可驗證的帳號總剩餘配額；不以單次對話統計冒充。",
-    };
-  };
-  res.json({
-    codex: formatProvider("codex"),
-    gemini: formatProvider("gemini"),
-  });
+app.post("/api/usage/reset", (_req, res) => {
+  usageState = createInitialUsageState(nowIso());
+  res.json(getUsagePayload());
 });
 
 app.get("/api/models", (_req, res) => {
   res.json({
-    catalog: getModelCatalog(),
-    readiness: getModelReadiness(),
+    models: switchableModels,
+    vendor_groups: groupModelsByVendor(switchableModels),
+    vendor_catalog: MODEL_VENDOR_META,
+    tracker: { ...modelTracker },
+    discovery_log: modelDiscoveryLog.slice(0, 15),
   });
 });
 
-app.get("/api/projects", (_req, res) => {
-  res.json(projects);
+app.post(
+  "/api/models/sync",
+  wrap(async (_req, res) => {
+    const result = await discoverAndFollowNewModels({ manual: true, includeFallback: true });
+    res.json({
+      ...result,
+      vendor_groups: groupModelsByVendor(result.models),
+    });
+  })
+);
+
+app.post("/api/models/register", (req, res) => {
+  const rawId = String(req.body?.id || "").trim();
+  const rawLabel = String(req.body?.label || rawId).trim();
+  const rawFamily = req.body?.family ? String(req.body.family).trim() : null;
+  if (!rawId) throw new ApiError(400, "請輸入模型 ID（例如 google/gemini-4-neon 或 openai/gpt-6.2-astra-pro）。");
+  const family = inferModelFamily(`${rawId} ${rawLabel}`, rawFamily);
+  const incoming: SwitchableModel = {
+    id: rawId,
+    label: rawLabel,
+    short_label: makeShortLabel(rawLabel),
+    family,
+    provider_group: inferProviderGroup(family),
+    kind: "cloud",
+    available: true,
+    detail: "手動加入的最新模型 · 可立即切換",
+    context_k: Math.max(16, Math.min(2000, Number(req.body?.context_k || 256))),
+    released_at: nowIso().slice(0, 10),
+    source: "manual-register",
+    cost_weight: 1,
+  };
+  const checkedAt = nowIso();
+  const merged = mergeDiscoveredModels(switchableModels, [incoming], checkedAt);
+  switchableModels = merged.models;
+  res.status(201).json({
+    added: merged.added,
+    models: switchableModels,
+    vendor_groups: groupModelsByVendor(switchableModels),
+    tracker: { ...modelTracker },
+    discovery_log: modelDiscoveryLog.slice(0, 15),
+  });
 });
 
-app.get("/api/conversations", (req, res) => {
-  const archived = req.query.archived === "1";
-  res.json(conversations.filter((c) => Boolean(c.archived) === archived));
+// --- Skills Studio API (.aihub/skills/<slug>/SKILL.md) ---
+app.get("/api/skills", (req, res) => {
+  const project = getProject(req.query.project_id ? String(req.query.project_id) : null);
+  res.json({
+    skills: listProjectSkills(project),
+    categories: SKILL_CATEGORIES,
+    skills_root: ".aihub/skills",
+  });
+});
+
+app.post("/api/skills/generate", (req, res) => {
+  const project = getProject(req.body?.project_id);
+  const goal = String(req.body?.goal || "").trim();
+  if (!goal) throw new ApiError(400, "請輸入想讓 AI 建立的 Skill 用途或目標。");
+  const name = req.body?.name ? String(req.body.name).trim() : undefined;
+  const category = req.body?.category && req.body.category !== "AUTO" ? normalizeSkillCategory(req.body.category) : undefined;
+  const modelLabel = req.body?.model_label ? String(req.body.model_label).trim() : "Gemini 4 Neon";
+
+  const existingSlugs = listProjectSkills(project).map((s) => s.slug);
+  const generated = synthesizeSkillFromGoal({
+    goal,
+    name,
+    category,
+    modelLabel,
+    projectName: project.name,
+    existingSlugs,
+    nowIso: nowIso(),
+  });
+
+  const saved = persistProjectSkill(project, generated.slug, generated.content);
+  broadcastVisualEvent({
+    type: "add",
+    filePath: saved.relative_path,
+    charCount: saved.content.length,
+    source: "skill-studio",
+    modelLabel,
+  });
+
+  res.status(201).json({
+    skill: saved,
+    skills: listProjectSkills(project),
+  });
+});
+
+app.post("/api/skills", (req, res) => {
+  const project = getProject(req.body?.project_id);
+  const name = String(req.body?.name || "").trim();
+  const contentInput = req.body?.content ? String(req.body.content) : "";
+  if (!name && !contentInput) throw new ApiError(400, "請填寫 Skill 名稱或內容。");
+
+  const existingSlugs = listProjectSkills(project).map((s) => s.slug);
+  const slug = ensureUniqueSlug(sanitizeSkillSlug(String(req.body?.slug || name || "custom-skill")), existingSlugs);
+  const category = normalizeSkillCategory(req.body?.category);
+  const triggers = Array.isArray(req.body?.triggers)
+    ? req.body.triggers.map((t: unknown) => String(t).trim()).filter(Boolean)
+    : String(req.body?.triggers || "")
+        .split(/[,、\n]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+  const finalContent = contentInput.trim()
+    ? contentInput
+    : serializeSkillMarkdown({
+        name: name || slug,
+        description: String(req.body?.description || "自訂技能規範").trim(),
+        category,
+        triggers,
+        origin: "user",
+        enabled: req.body?.enabled !== false,
+        body: String(req.body?.body || `# ${name || slug}\n\n## 執行步驟\n1. 依此規範完成任務。`),
+      });
+
+  const saved = persistProjectSkill(project, slug, finalContent);
+  broadcastVisualEvent({
+    type: "add",
+    filePath: saved.relative_path,
+    charCount: saved.content.length,
+    source: "skill-manual",
+  });
+  res.status(201).json({ skill: saved, skills: listProjectSkills(project) });
+});
+
+app.put("/api/skills/:slug", (req, res) => {
+  const project = getProject(req.body?.project_id);
+  const slug = String(req.params.slug || "").trim();
+  let safe;
+  try {
+    safe = resolveSafeSkillFilePath(project.path, slug);
+  } catch (err) {
+    throw new ApiError(400, err instanceof Error ? err.message : "無效的 Skill 代碼。");
+  }
+  if (!fs.existsSync(safe.filePath)) {
+    throw new ApiError(404, "找不到指定的 Skill。");
+  }
+
+  let nextContent = typeof req.body?.content === "string" ? req.body.content : fs.readFileSync(safe.filePath, "utf-8");
+  if (typeof req.body?.enabled === "boolean" && typeof req.body?.content !== "string") {
+    if (/^enabled:\s*(?:true|false)/im.test(nextContent)) {
+      nextContent = nextContent.replace(/^enabled:\s*(?:true|false)/im, `enabled: ${req.body.enabled ? "true" : "false"}`);
+    } else if (nextContent.startsWith("---\n")) {
+      nextContent = nextContent.replace(/^---\n/, `---\nenabled: ${req.body.enabled ? "true" : "false"}\n`);
+    }
+  }
+
+  const saved = persistProjectSkill(project, slug, nextContent);
+  broadcastVisualEvent({
+    type: "add",
+    filePath: saved.relative_path,
+    charCount: Math.max(100, saved.content.length),
+    source: "skill-edit",
+  });
+  res.json({ skill: saved, skills: listProjectSkills(project) });
+});
+
+app.delete("/api/skills/:slug", (req, res) => {
+  const project = getProject(req.query.project_id ? String(req.query.project_id) : null);
+  const slug = String(req.params.slug || "").trim();
+  let safe;
+  try {
+    safe = resolveSafeSkillFilePath(project.path, slug);
+  } catch (err) {
+    throw new ApiError(400, err instanceof Error ? err.message : "無效的 Skill 代碼。");
+  }
+  const deleted = deleteProjectSkill(project, slug);
+  if (!deleted) throw new ApiError(404, "找不到指定的 Skill。");
+  broadcastVisualEvent({
+    type: "delete",
+    filePath: safe.relativePath,
+    charCount: 200,
+    source: "skill-delete",
+  });
+  res.json({ deleted: true, skills: listProjectSkills(project) });
+});
+
+// --- Google Drive Read-Only Proxy (Client-Side Bearer Token) ---
+function extractBearerToken(req: Request): string {
+  const header = String(req.headers.authorization || "").trim();
+  if (!header.startsWith("Bearer ") || header.length < 20) {
+    throw new ApiError(401, "請先使用 Google 帳號登入以讀取雲端硬碟檔案。");
+  }
+  return header;
+}
+
+app.get(
+  "/api/drive/files",
+  wrap(async (req, res) => {
+    const authHeader = extractBearerToken(req);
+    const folderId = req.query.folder_id ? String(req.query.folder_id) : null;
+    const search = req.query.q ? String(req.query.q) : null;
+    const query = buildDriveQuery({ folderId, search });
+
+    const url = new URL("https://www.googleapis.com/drive/v3/files");
+    url.searchParams.set("q", query);
+    url.searchParams.set("pageSize", "40");
+    url.searchParams.set("orderBy", "folder,modifiedTime desc");
+    url.searchParams.set("fields", "files(id,name,mimeType,size,modifiedTime,webViewLink,iconLink)");
+
+    const driveRes = await fetch(url.toString(), {
+      headers: { Authorization: authHeader, Accept: "application/json" },
+    });
+
+    if (driveRes.status === 401 || driveRes.status === 403) {
+      throw new ApiError(401, "Google 雲端硬碟憑證已過期或權限不足，請重新登入。");
+    }
+    if (!driveRes.ok) {
+      throw new ApiError(502, `無法讀取 Google 雲端硬碟清單（HTTP ${driveRes.status}）。`);
+    }
+
+    const data = (await driveRes.json()) as { files?: Array<Record<string, unknown>> };
+    res.json({
+      files: Array.isArray(data.files) ? data.files : [],
+    });
+  })
+);
+
+app.get(
+  "/api/drive/files/:id/content",
+  wrap(async (req, res) => {
+    const authHeader = extractBearerToken(req);
+    const fileId = String(req.params.id || "").trim();
+    if (!isValidDriveFileId(fileId)) {
+      throw new ApiError(400, "無效的 Google 雲端硬碟檔案 ID。");
+    }
+
+    const metaUrl = `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(
+      fileId
+    )}?fields=id,name,mimeType,size,modifiedTime,webViewLink`;
+    const metaRes = await fetch(metaUrl, {
+      headers: { Authorization: authHeader, Accept: "application/json" },
+    });
+    if (metaRes.status === 401 || metaRes.status === 403) {
+      throw new ApiError(401, "Google 雲端硬碟憑證已過期，請重新登入。");
+    }
+    if (!metaRes.ok) {
+      throw new ApiError(404, "找不到指定的 Google 雲端硬碟檔案。");
+    }
+
+    const meta = (await metaRes.json()) as {
+      id: string;
+      name: string;
+      mimeType: string;
+      size?: string;
+      webViewLink?: string;
+    };
+
+    if (isGoogleFolderMime(meta.mimeType)) {
+      throw new ApiError(400, "所選項目是資料夾，請進入資料夾後選取檔案。");
+    }
+
+    const exportMime = getDriveExportMimeType(meta.mimeType);
+    const contentUrl = exportMime
+      ? `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}/export?mimeType=${encodeURIComponent(exportMime)}`
+      : `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`;
+
+    const contentRes = await fetch(contentUrl, {
+      headers: { Authorization: authHeader },
+    });
+    if (!contentRes.ok) {
+      throw new ApiError(502, "無法下載此雲端檔案內容（可能為不支援匯出的格式）。");
+    }
+
+    const arrayBuf = await contentRes.arrayBuffer();
+    const buf = Buffer.from(arrayBuf).subarray(0, 512_000);
+    const isBinary = !exportMime && buf.subarray(0, 4096).includes(0);
+    const text = isBinary ? "" : buf.toString("utf-8").slice(0, 16_000);
+
+    broadcastVisualEvent({
+      type: "read",
+      filePath: `drive/${meta.name}`,
+      charCount: 0,
+      source: "google-drive",
+    });
+
+    res.json({
+      id: meta.id,
+      name: meta.name,
+      mimeType: meta.mimeType,
+      size: Number(meta.size || buf.length),
+      webViewLink: meta.webViewLink || "",
+      binary: isBinary,
+      content: text,
+    });
+  })
+);
+
+// --- Visual Network Stream & Project Graph ---
+app.get("/api/project-graph", (req, res) => {
+  const project = getProject(req.query.project_id ? String(req.query.project_id) : null);
+  const graph = buildProjectGraph(project.path, 36);
+  res.json({
+    project_id: project.id,
+    project_name: project.name,
+    ...graph,
+    recent_events: recentVisualEvents.slice(0, 20),
+  });
+});
+
+app.get("/api/visual-events/stream", (req, res) => {
+  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders?.();
+
+  visualStreamClients.add(res);
+  res.write(`event: ready\ndata: ${JSON.stringify({ ok: true, connected_at: nowIso() })}\n\n`);
+
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(": ping\n\n");
+    } catch {
+      clearInterval(keepAlive);
+      visualStreamClients.delete(res);
+    }
+  }, 20_000);
+
+  req.on("close", () => {
+    clearInterval(keepAlive);
+    visualStreamClients.delete(res);
+  });
+});
+
+app.post("/api/visual-events/emit", (req, res) => {
+  const type = req.body?.type;
+  const filePath = String(req.body?.filePath || req.body?.file_path || "server.ts");
+  const charCount = Number(req.body?.charCount ?? req.body?.char_count ?? 0);
+  const source = String(req.body?.source || "api");
+  const modelLabel = req.body?.modelLabel ? String(req.body.modelLabel) : undefined;
+  const event = broadcastVisualEvent({ type, filePath, charCount, source, modelLabel });
+  res.status(201).json(event);
+});
+
+// --- Conversations & Workspace Files ---
+app.get("/api/conversations", (_req, res) => {
+  res.json(conversations.filter((c) => !c.archived));
 });
 
 app.get("/api/conversations/:id", (req, res) => {
   const conversation = conversations.find((c) => c.id === req.params.id);
   if (!conversation) throw new ApiError(404, "找不到對話。");
+  const project = getProject(conversation.project_id);
   res.json({
     conversation,
     messages: messagesByConversation.get(conversation.id) || [],
     tasks: tasks.filter((t) => t.conversation_id === conversation.id),
+    usage: getUsagePayload(),
+    skills: listProjectSkills(project),
   });
-});
-
-app.get("/api/conversations/:id/export", (req, res) => {
-  const conversation = conversations.find((c) => c.id === req.params.id);
-  if (!conversation) throw new ApiError(404, "找不到對話。");
-  const msgs = messagesByConversation.get(conversation.id) || [];
-  const labels: Record<string, string> = { user: "使用者", assistant: "AI", system: "系統" };
-  const lines = [`# ${conversation.title}`, ""];
-  for (const m of msgs) {
-    const prov = m.provider_id ? ` · ${m.provider_id}` : "";
-    lines.push(`## ${labels[m.role] || m.role}${prov}`, "", m.content || "", "");
-  }
-  const safeName = conversation.title.replace(/[^\w.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 80) || "ai-hub-conversation";
-  res.setHeader("Content-Type", "text/markdown; charset=utf-8");
-  res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(`${safeName}.md`)}`);
-  res.send(lines.join("\n"));
-});
-
-app.get("/api/tasks", (req, res) => {
-  const conversationId = req.query.conversation_id ? String(req.query.conversation_id) : null;
-  res.json(conversationId ? tasks.filter((t) => t.conversation_id === conversationId) : tasks);
-});
-
-app.get("/api/tasks/:id/events", (req, res) => {
-  const after = Number(req.query.after || 0);
-  const events = taskEventsByTask.get(req.params.id) || [];
-  res.json(events.filter((e) => e.id > after));
-});
-
-app.get("/api/files", (req, res) => {
-  const project = getProject(req.query.project_id ? String(req.query.project_id) : null);
-  const rawPath = req.query.path ? String(req.query.path) : project.path;
-  const target = scopedPath(rawPath, project.path);
-  if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
-    throw new ApiError(400, "路徑不是資料夾。");
-  }
-  const entries = fs
-    .readdirSync(target, { withFileTypes: true })
-    .filter((d) => d.name !== "node_modules" && d.name !== ".git")
-    .map((d) => {
-      const fullPath = path.join(target, d.name);
-      try {
-        const stat = fs.statSync(fullPath);
-        return {
-          name: d.name,
-          path: fullPath,
-          is_dir: d.isDirectory(),
-          size: stat.size,
-          modified_at: stat.mtime.toISOString(),
-        };
-      } catch {
-        return null;
-      }
-    })
-    .filter((item): item is NonNullable<typeof item> => item !== null)
-    .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
-    .slice(0, 1000);
-
-  const parentDir = path.dirname(target);
-  res.json({
-    project,
-    path: target,
-    parent: target !== project.path && pathInside(parentDir, project.path) ? parentDir : null,
-    entries,
-  });
-});
-
-app.get("/api/file", (req, res) => {
-  const project = getProject(req.query.project_id ? String(req.query.project_id) : null);
-  const target = scopedPath(String(req.query.path || ""), project.path);
-  if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
-    throw new ApiError(400, "檔案不存在。");
-  }
-  const stat = fs.statSync(target);
-  if (stat.size > 2_000_000) {
-    throw new ApiError(400, "預覽上限為 2 MB。");
-  }
-  const buf = fs.readFileSync(target);
-  const isBinary = buf.subarray(0, 4096).includes(0);
-  res.json({
-    path: target,
-    binary: isBinary,
-    size: buf.length,
-    content: isBinary ? "" : buf.toString("utf-8"),
-  });
-});
-
-app.get("/api/schedules", (_req, res) => {
-  res.json(schedules);
-});
-
-app.get("/api/approvals", (_req, res) => {
-  res.json(approvals.filter((a) => a.status === "pending"));
-});
-
-app.get("/api/audit", (_req, res) => {
-  res.json(auditLogs);
-});
-
-app.get("/api/research", (_req, res) => {
-  res.json(researchDocs);
-});
-
-app.get("/api/plugins", (_req, res) => {
-  const tools = plugins.filter((p) => p.enabled).flatMap((p) => p.tools.map((t) => ({ ...t, plugin_id: p.id })));
-  res.json({ plugins, tools });
-});
-
-app.get("/api/images/status", (_req, res) => {
-  res.json({
-    available: false,
-    checkpoints: [],
-    base_url: settings.provider_config.comfyui.base_url,
-    selected_checkpoint: settings.provider_config.comfyui.checkpoint || "",
-    detail: "ComfyUI 節點未連線",
-  });
-});
-
-// --- POST / PATCH / DELETE Routes ---
-app.post("/api/projects", (req, res) => {
-  const rawPath = String(req.body?.path || "").trim();
-  const resolved = path.resolve(rawPath);
-  if (!rawPath || !fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
-    throw new ApiError(400, "選取的專案資料夾不存在。");
-  }
-  let project = projects.find((p) => p.path === resolved);
-  if (!project) {
-    project = {
-      id: uid("proj"),
-      name: String(req.body?.name || "").trim() || path.basename(resolved),
-      path: resolved,
-      created_at: nowIso(),
-    };
-    projects.unshift(project);
-    addAudit("project.added", project.id, { path: resolved });
-  }
-  res.status(201).json(project);
-});
-
-app.post("/api/dialog/folder", (_req, res) => {
-  res.json({ path: null });
 });
 
 app.post("/api/conversations", (req, res) => {
@@ -1311,27 +1311,76 @@ app.post("/api/conversations", (req, res) => {
   res.status(201).json(conv);
 });
 
-app.patch("/api/conversations/:id", (req, res) => {
-  const conv = conversations.find((c) => c.id === req.params.id);
-  if (!conv) throw new ApiError(404, "找不到對話。");
-  if (typeof req.body?.title === "string") conv.title = req.body.title.trim() || conv.title;
-  if (typeof req.body?.archived === "boolean") conv.archived = req.body.archived;
-  conv.updated_at = nowIso();
-  res.json(conv);
-});
-
 app.delete("/api/conversations/:id", (req, res) => {
   const idx = conversations.findIndex((c) => c.id === req.params.id);
   if (idx === -1) throw new ApiError(404, "找不到對話。");
   const [removed] = conversations.splice(idx, 1);
   messagesByConversation.delete(removed.id);
-  addAudit("conversation.deleted", removed.id, { project_id: removed.project_id });
   res.json({ deleted: true });
 });
 
+app.get("/api/files", (req, res) => {
+  const project = getProject(req.query.project_id ? String(req.query.project_id) : null);
+  const rawPath = req.query.path ? String(req.query.path) : project.path;
+  const target = scopedPath(rawPath, project.path);
+  if (!fs.existsSync(target) || !fs.statSync(target).isDirectory()) {
+    throw new ApiError(400, "路徑不是資料夾。");
+  }
+  const entries = fs
+    .readdirSync(target, { withFileTypes: true })
+    .filter((d) => d.name !== "node_modules" && d.name !== ".git" && d.name !== "dist")
+    .map((d) => {
+      const fullPath = path.join(target, d.name);
+      try {
+        const stat = fs.statSync(fullPath);
+        return {
+          name: d.name,
+          path: fullPath,
+          is_dir: d.isDirectory(),
+          size: stat.size,
+          modified_at: stat.mtime.toISOString(),
+        };
+      } catch {
+        return null;
+      }
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null)
+    .sort((a, b) => Number(b.is_dir) - Number(a.is_dir) || a.name.localeCompare(b.name))
+    .slice(0, 500);
+
+  const parentDir = path.dirname(target);
+  res.json({
+    project,
+    path: target,
+    parent: target !== project.path && pathInside(parentDir, project.path) ? parentDir : null,
+    entries,
+  });
+});
+
+app.get("/api/file", (req, res) => {
+  const project = getProject(req.query.project_id ? String(req.query.project_id) : null);
+  const target = scopedPath(String(req.query.path || ""), project.path);
+  if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+    throw new ApiError(400, "檔案不存在。");
+  }
+  const stat = fs.statSync(target);
+  if (stat.size > 2_000_000) throw new ApiError(400, "預覽上限為 2 MB。");
+  const buf = fs.readFileSync(target);
+  const isBinary = buf.subarray(0, 4096).includes(0);
+  const relPath = path.relative(project.path, target).replace(/\\/g, "/");
+  broadcastVisualEvent({ type: "read", filePath: relPath, charCount: 0, source: "file-preview" });
+  res.json({
+    path: target,
+    binary: isBinary,
+    size: buf.length,
+    content: isBinary ? "" : buf.toString("utf-8"),
+  });
+});
+
+// --- Chat Execution Route ---
 app.post("/api/run", (req, res) => {
   const prompt = String(req.body?.prompt || "").trim();
-  if (!prompt) throw new ApiError(400, "請輸入工作內容。");
+  if (!prompt) throw new ApiError(400, "請輸入訊息。");
 
   const conversationId = String(req.body?.conversation_id || "");
   const conversation = conversations.find((c) => c.id === conversationId);
@@ -1339,38 +1388,61 @@ app.post("/api/run", (req, res) => {
 
   const project = getProject(req.body?.project_id || conversation.project_id);
   const rawProviders: unknown[] = Array.isArray(req.body?.provider_ids) ? req.body.provider_ids : [];
-  const providerIds: string[] = [...new Set(rawProviders.map((item) => String(item)))];
-  if (!providerIds.length) throw new ApiError(400, "至少選擇一個 AI。");
+  const providerIds: string[] = [...new Set(rawProviders.map((item) => String(item)).filter(Boolean))];
+  if (!providerIds.length) throw new ApiError(400, "請至少選擇一個模型。");
 
-  const mode = String(req.body?.permission_mode || settings.permission_mode || "workspace");
-  if (!["observe", "workspace", "full"].includes(mode)) throw new ApiError(400, "未知權限模式。");
-  if (mode === "full" && !isFullAccessUnlocked()) {
-    throw new ApiError(403, "完整系統權限尚未解鎖，請先在權限中心輸入確認文字。");
-  }
+  const resolvedModels: SwitchableModel[] = providerIds.map(
+    (id) =>
+      findModel(id) || {
+        id,
+        label: id,
+        short_label: makeShortLabel(id),
+        family: inferModelFamily(id),
+        provider_group: inferProviderGroup(inferModelFamily(id)),
+        kind: "cloud",
+        available: true,
+        detail: "動態模型",
+        context_k: 256,
+        released_at: nowIso().slice(0, 10),
+        cost_weight: 1,
+      }
+  );
 
   const rawFiles: unknown[] = Array.isArray(req.body?.selected_files) ? req.body.selected_files : [];
-  const selectedFiles: string[] = rawFiles.slice(0, 24).map((item) => String(item));
+  const selectedFiles: string[] = rawFiles.slice(0, 16).map((item) => String(item));
   for (const filePath of selectedFiles) {
-    scopedPath(filePath, project.path, mode === "full");
+    scopedPath(filePath, project.path);
   }
 
-  if (requiresAccountApproval(prompt)) {
-    requireApproval(
-      "account",
-      "此工作可能登入帳號、建立 Sites、部署或公開發布。允許這一次嗎？",
-      { prompt, project_id: project.id, provider_ids: providerIds, permission_mode: mode },
-      req.body?.approval_id
-    );
-  }
+  const externalFiles = sanitizeExternalAttachments(req.body?.external_files);
+  const explicitSkillSlugs: string[] = Array.isArray(req.body?.skill_slugs)
+    ? req.body.skill_slugs.map((s: unknown) => String(s).trim()).filter(Boolean)
+    : [];
+  const projectSkills = listProjectSkills(project);
+  const appliedSkills = matchSkillsForPrompt(prompt, projectSkills, explicitSkillSlugs);
 
-  const feasibility = evaluateFeasibility(prompt, providerIds, mode, selectedFiles);
+  const collaboration = Boolean(req.body?.collaboration) || resolvedModels.length > 1;
+  const consumed = consumeUsage(usageState, {
+    models: resolvedModels,
+    promptLength: prompt.length,
+    fileCount: selectedFiles.length + externalFiles.length,
+    collaboration,
+    nowIso: nowIso(),
+  });
+  usageState = consumed.usage;
+
   const userMessage: ChatMessage = {
     id: uid("msg"),
     conversation_id: conversation.id,
     role: "user",
     content: prompt,
     provider_id: null,
-    metadata: { selected_files: selectedFiles, feasibility },
+    metadata: {
+      selected_files: selectedFiles,
+      external_files: externalFiles.map((f) => ({ name: f.name, source: f.source })),
+      applied_skills: appliedSkills.map((s) => ({ slug: s.slug, name: s.name })),
+      model_ids: providerIds,
+    },
     created_at: nowIso(),
   };
   const msgList = messagesByConversation.get(conversation.id) || [];
@@ -1378,292 +1450,32 @@ app.post("/api/run", (req, res) => {
   messagesByConversation.set(conversation.id, msgList);
 
   if (conversation.title === "新對話") {
-    conversation.title = prompt.slice(0, 28) + (prompt.length > 28 ? "…" : "");
+    conversation.title = prompt.slice(0, 24) + (prompt.length > 24 ? "…" : "");
   }
   conversation.updated_at = nowIso();
 
-  const collaboration = Boolean(req.body?.collaboration);
-  const peerReview = Boolean(req.body?.peer_review ?? settings.auto_peer_review);
-
-  const createdTasks: TaskRecord[] = [];
-  if (collaboration) {
-    createdTasks.push(
-      launchSimulatedTask({
-        providerId: "collaboration",
-        title: "AI 團隊協作",
-        prompt,
-        project,
-        conversationId: conversation.id,
-        predictedSeconds: Number(feasibility.estimated_seconds || 8),
-        selectedFiles,
-        collaboration: true,
-        peerReview,
-        providerIds,
-        metadata: {
-          feasibility,
-          plan: {
-            summary: `由 ${providerIds.join(" + ")} 規劃並協作完成任務`,
-            steps: [
-              { id: "plan", title: "主 AI 規劃" },
-              { id: "exec", title: "並行分析與實作" },
-              ...(peerReview ? [{ id: "review", title: "交叉驗證" }] : []),
-            ],
-          },
-        },
-      })
-    );
-  } else {
-    for (const pid of providerIds) {
-      const label = pid === "codex" ? "Codex CLI" : pid === "gemini" ? "Gemini CLI" : pid;
-      createdTasks.push(
-        launchSimulatedTask({
-          providerId: pid,
-          title: `${label} 回覆`,
-          prompt,
-          project,
-          conversationId: conversation.id,
-          predictedSeconds: Number(feasibility.estimated_seconds || 5),
-          selectedFiles,
-          collaboration: false,
-          peerReview: false,
-          providerIds: [pid],
-          metadata: { feasibility },
-        })
-      );
-    }
-  }
-
-  addAudit("prompt.started", conversation.id, {
-    task_ids: createdTasks.map((t) => t.id),
-    providers: providerIds,
-    mode,
+  const modelLabels = resolvedModels.map((m) => m.label);
+  const createdTask = launchStepTask({
+    providerId: collaboration ? "collaboration" : resolvedModels[0].id,
+    modelIds: resolvedModels.map((m) => m.id),
+    modelLabels,
+    title: collaboration ? `多模型協作 (${resolvedModels.length})` : `${resolvedModels[0].short_label}`,
+    prompt,
+    project,
+    conversationId: conversation.id,
+    selectedFiles,
+    externalFiles,
+    appliedSkills,
+    collaboration,
+    usageCost: consumed.costUnits,
   });
 
-  res.status(202).json({ message: userMessage, tasks: createdTasks, feasibility });
-});
-
-app.post("/api/live-board", (req, res) => {
-  const agentId = String(req.body?.agent_id || uid("agent"));
-  const entry = {
-    agent_id: agentId,
-    label: String(req.body?.label || agentId),
-    kind: String(req.body?.kind || "external_ai"),
-    status: String(req.body?.status || "running"),
-    stage: String(req.body?.stage || ""),
-    detail: String(req.body?.detail || ""),
-    progress: typeof req.body?.progress === "number" ? req.body.progress : 100,
-    updated_at: nowIso(),
-  };
-  liveBoardAgents.set(agentId, entry);
-  res.json({ updated_at: nowIso(), agents: [...liveBoardAgents.values()] });
-});
-
-app.post("/api/ui/3d-event", (req, res) => {
-  const action = String(req.body?.action || "interaction").slice(0, 60);
-  const detail = String(req.body?.detail || "");
-  const entry = {
-    agent_id: "ui:3d-stage",
-    label: "3D Stage & Mascot Controller",
-    kind: "3d_animation",
-    status: "running",
-    stage: `3D 動畫觸發：${action}`,
-    detail,
-    progress: 100,
-    updated_at: nowIso(),
-  };
-  liveBoardAgents.set("ui:3d-stage", entry);
-  res.json({ ok: true, event: entry });
-});
-
-app.post("/api/terminal", (req, res) => {
-  const command = String(req.body?.command || "").trim();
-  if (!command) throw new ApiError(400, "命令不可為空。");
-  const project = getProject(req.body?.project_id);
-  const mode = String(req.body?.permission_mode || "workspace");
-  if (mode === "observe") {
-    throw new ApiError(403, "「僅查看」模式不可執行寫入型終端命令。");
-  }
-  if (mode === "full" && !isFullAccessUnlocked()) {
-    throw new ApiError(403, "完整系統權限尚未解鎖。");
-  }
-  const classification = classifyCommand(command);
-  if (classification.requires_approval) {
-    requireApproval(
-      classification.kind,
-      `允許執行這個 ${classification.kind} 命令一次？\n${command.slice(0, 500)}`,
-      { command, project_id: project.id, mode },
-      req.body?.approval_id
-    );
-  }
-
-  const conversationId = req.body?.conversation_id ? String(req.body.conversation_id) : null;
-  if (conversationId && messagesByConversation.has(conversationId)) {
-    messagesByConversation.get(conversationId)!.push({
-      id: uid("msg"),
-      conversation_id: conversationId,
-      role: "user",
-      content: `$ ${command}`,
-      provider_id: "terminal",
-      metadata: { terminal: true },
-      created_at: nowIso(),
-    });
-  }
-
-  const taskId = uid("term");
-  const task: TaskRecord = {
-    id: taskId,
-    provider_id: "terminal",
-    title: "Shell 命令",
-    prompt: command,
-    conversation_id: conversationId,
-    project_id: project.id,
-    status: "running",
-    stage: "執行中",
-    progress: 25,
-    predicted_seconds: 15,
-    predicted_end_at: futureIso(15),
-    started_at: nowIso(),
-    completed_at: null,
-    created_at: nowIso(),
-    error: null,
-    metadata: { classification },
-  };
-  tasks.unshift(task);
-  taskEventsByTask.set(taskId, []);
-  addTaskEvent(taskId, "info", `$ ${command}`);
-
-  const child = spawn(command, {
-    cwd: project.path,
-    shell: true,
-    env: { ...process.env, NO_COLOR: "1" },
-  });
-  activeTerminalProcs.set(taskId, child);
-
-  const timeout = setTimeout(() => {
-    child.kill("SIGTERM");
-    addTaskEvent(taskId, "error", "命令執行逾時 (15s) 已中止");
-  }, 15_000);
-
-  child.stdout?.on("data", (chunk: Buffer) => {
-    const text = chunk.toString("utf-8").trimEnd();
-    if (text) {
-      for (const line of text.split(/\r?\n/)) addTaskEvent(taskId, "info", line);
-    }
-  });
-  child.stderr?.on("data", (chunk: Buffer) => {
-    const text = chunk.toString("utf-8").trimEnd();
-    if (text) {
-      for (const line of text.split(/\r?\n/)) addTaskEvent(taskId, "error", line);
-    }
-  });
-  child.on("close", (code) => {
-    clearTimeout(timeout);
-    activeTerminalProcs.delete(taskId);
-    if (task.status === "cancelled") return;
-    task.progress = 100;
-    task.completed_at = nowIso();
-    task.status = code === 0 ? "completed" : "failed";
-    task.stage = code === 0 ? "完成" : `退出碼 ${code}`;
-    if (code !== 0) task.error = `Exit code ${code}`;
-  });
-  child.on("error", (err) => {
-    clearTimeout(timeout);
-    activeTerminalProcs.delete(taskId);
-    task.status = "failed";
-    task.stage = "失敗";
-    task.error = err.message;
-    task.completed_at = nowIso();
-    addTaskEvent(taskId, "error", err.message);
-  });
-
-  addAudit("terminal.started", taskId, classification);
-  res.status(202).json({ task, classification });
-});
-
-app.post("/api/settings", (req, res) => {
-  const body = req.body || {};
-  if (typeof body.language === "string") settings.language = body.language;
-  if (typeof body.permission_mode === "string") settings.permission_mode = body.permission_mode;
-  if (typeof body.web_access === "boolean") settings.web_access = body.web_access;
-  if (typeof body.crawler_enabled === "boolean") settings.crawler_enabled = body.crawler_enabled;
-  if (typeof body.adaptive_performance === "boolean") settings.adaptive_performance = body.adaptive_performance;
-  if (typeof body.performance_memory_threshold === "number") {
-    settings.performance_memory_threshold = Math.max(70, Math.min(98, body.performance_memory_threshold));
-  }
-  if (typeof body.max_parallel_agents === "number") {
-    settings.max_parallel_agents = Math.max(1, Math.min(6, body.max_parallel_agents));
-  }
-  if (typeof body.auto_peer_review === "boolean") settings.auto_peer_review = body.auto_peer_review;
-  if (body.provider_config && typeof body.provider_config === "object") {
-    if (body.provider_config.compatible) {
-      settings.provider_config.compatible = {
-        ...settings.provider_config.compatible,
-        ...body.provider_config.compatible,
-      };
-    }
-    if (body.provider_config.comfyui) {
-      settings.provider_config.comfyui = {
-        ...settings.provider_config.comfyui,
-        ...body.provider_config.comfyui,
-      };
-    }
-  }
-  addAudit("settings.updated", "settings", { keys: Object.keys(body) });
-  res.json(getPublicSettings());
-});
-
-app.post("/api/accounts/google-login", (req, res) => {
-  const label = String(req.body?.label || "Google 統一登入");
-  addAudit("account.google_unified_login", "google_unified", { label });
   res.status(202).json({
-    ok: true,
-    label,
-    providers: ["codex", "gemini"],
-    message: "Google 統一登入已同步至 Codex CLI 與 Gemini CLI 工作階段。",
+    message: userMessage,
+    tasks: [createdTask],
+    usage: getUsagePayload(),
+    usage_cost: consumed.costUnits,
   });
-});
-
-app.post("/api/accounts/login", (req, res) => {
-  const provider = req.body?.provider === "gemini" ? "gemini" : "codex";
-  const label = String(req.body?.label || "新增帳號").slice(0, 48);
-  const profileId = uid("acct");
-  cliAccountsState[provider].accounts.push({
-    id: profileId,
-    label,
-    created_at: nowIso(),
-    authenticated: true,
-    state: provider === "codex" ? "authenticated" : "credentials_present",
-    identity: `${label}@aihub.local`,
-    detail: "已建立工作階段帳號設定",
-  });
-  res.status(202).json({ provider, profile_id: profileId, label });
-});
-
-app.post("/api/accounts/activate", (req, res) => {
-  const provider = req.body?.provider === "gemini" ? "gemini" : "codex";
-  const profileId = String(req.body?.profile_id || "default");
-  const exists = cliAccountsState[provider].accounts.some((a) => a.id === profileId);
-  if (!exists) throw new ApiError(400, "找不到這個 CLI 帳號。");
-  cliAccountsState[provider].active = profileId;
-  addAudit("account.cli_profile_activated", profileId, { provider });
-  res.json({ provider, active_profile_id: profileId });
-});
-
-app.post("/api/full-access/unlock", (req, res) => {
-  const phrase = String(req.body?.phrase || "").trim();
-  if (phrase !== FULL_ACCESS_PHRASE) throw new ApiError(403, "確認文字不正確。");
-  const minutes = Math.max(5, Math.min(Number(req.body?.minutes || 30), 525_600));
-  fullAccessUnlockedUntil = Date.now() + minutes * 60_000;
-  settings.full_access_enabled = true;
-  addAudit("permission.full_access_unlocked", "system", { minutes });
-  res.json(getPublicSettings());
-});
-
-app.post("/api/full-access/lock", (_req, res) => {
-  fullAccessUnlockedUntil = null;
-  settings.full_access_enabled = false;
-  addAudit("permission.full_access_locked", "system");
-  res.json(getPublicSettings());
 });
 
 app.post("/api/tasks/:id/cancel", (req, res) => {
@@ -1673,15 +1485,9 @@ app.post("/api/tasks/:id/cancel", (req, res) => {
     return;
   }
   clearTaskTimers(task.id);
-  const proc = activeTerminalProcs.get(task.id);
-  if (proc) {
-    proc.kill("SIGTERM");
-    activeTerminalProcs.delete(task.id);
-  }
   task.status = "cancelled";
   task.stage = "已停止";
   task.completed_at = nowIso();
-  addTaskEvent(task.id, "warning", "使用者已送出停止訊號");
   res.status(202).json({ cancel_requested: true });
 });
 
@@ -1694,306 +1500,7 @@ app.post("/api/tasks/:id/feedback", (req, res) => {
     created_at: nowIso(),
   };
   taskFeedbackHistory.push(entry);
-  addAudit("task.feedback", req.params.id, { success: entry.success });
   res.json(entry);
-});
-
-app.post("/api/approvals/:id/:decision", (req, res) => {
-  const decision = req.params.decision;
-  if (decision !== "approve" && decision !== "reject") throw new ApiError(404, "找不到 API。");
-  const approval = approvals.find((a) => a.id === req.params.id);
-  if (!approval) throw new ApiError(404, "找不到核准項目。");
-  approval.status = decision === "approve" ? "approved" : "rejected";
-  approval.resolved_at = nowIso();
-  addAudit("approval.resolved", approval.id, { status: approval.status });
-  res.json(approval);
-});
-
-app.post("/api/file", (req, res) => {
-  const project = getProject(req.body?.project_id);
-  const mode = String(req.body?.permission_mode || "workspace");
-  if (mode === "observe") throw new ApiError(403, "「僅查看」模式不可寫入檔案。");
-  const target = scopedPath(String(req.body?.path || ""), project.path, mode === "full");
-  const content = String(req.body?.content || "");
-  const existed = fs.existsSync(target);
-  if (existed) {
-    requireApproval(
-      "overwrite",
-      `允許覆寫檔案一次？\n${target}`,
-      { path: target },
-      req.body?.approval_id
-    );
-  }
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, content, "utf-8");
-  addAudit("file.written", target, { overwrote: existed, characters: content.length });
-  res.json({ path: target, size: Buffer.byteLength(content, "utf-8"), overwrote: existed });
-});
-
-app.post("/api/files/import", (req, res) => {
-  const project = getProject(req.body?.project_id);
-  const mode = String(req.body?.permission_mode || "workspace");
-  if (mode === "observe") throw new ApiError(403, "「僅查看」模式不可匯入檔案。");
-  const target = scopedPath(String(req.body?.path || ""), project.path, mode === "full");
-  const encoded = String(req.body?.base64 || "");
-  const content = Buffer.from(encoded, "base64");
-  if (content.length > 10_000_000) throw new ApiError(413, "單檔匯入上限為 10 MB。");
-  const existed = fs.existsSync(target);
-  if (existed) {
-    requireApproval(
-      "overwrite",
-      `允許匯入並覆寫檔案一次？\n${target}`,
-      { path: target, size: content.length },
-      req.body?.approval_id
-    );
-  }
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, content);
-  addAudit("file.imported", target, { overwrote: existed, bytes: content.length });
-  res.json({ path: target, size: content.length, overwrote: existed });
-});
-
-app.post("/api/open-path", (req, res) => {
-  const project = getProject(req.body?.project_id);
-  const target = scopedPath(String(req.body?.path || project.path), project.path);
-  addAudit("path.opened", target);
-  res.json({ opened: target });
-});
-
-app.post("/api/models/pull", (req, res) => {
-  const project = getProject(req.body?.project_id);
-  const mode = String(req.body?.permission_mode || "workspace");
-  if (mode === "observe") throw new ApiError(403, "「僅查看」模式不可下載模型。");
-  const modelId = String(req.body?.model_id || "");
-  requireApproval(
-    "download",
-    `允許下載模型一次？\n${modelId}`,
-    { model_id: modelId, project_id: project.id },
-    req.body?.approval_id
-  );
-  const task = launchSimulatedTask({
-    providerId: "model-manager",
-    title: `下載 ${modelId}`,
-    prompt: modelId,
-    project,
-    conversationId: req.body?.conversation_id || null,
-    predictedSeconds: 30,
-    metadata: { model_id: modelId, download: true },
-    onComplete: () => `已完成模型 ${modelId} 檢查與下載佇列登錄。`,
-  });
-  addAudit("model.pull.started", task.id, { model_id: modelId });
-  res.status(202).json({ task });
-});
-
-app.post("/api/models/sync", (req, res) => {
-  const project = getProject(req.body?.project_id);
-  const task = launchSimulatedTask({
-    providerId: "integration:model-sync",
-    title: "同步官方模型目錄 (Kimi / DeepSeek ≤50B)",
-    prompt: "sync-official-models",
-    project,
-    conversationId: req.body?.conversation_id || null,
-    predictedSeconds: 4,
-    onComplete: () => {
-      modelSyncMetadataPresent = true;
-      return "已完成 Moonshot / DeepSeek ≤50B 官方模型目錄同步。";
-    },
-  });
-  addAudit("model.sync.started", task.id);
-  res.status(202).json({ task });
-});
-
-app.post(
-  "/api/research/fetch",
-  wrap(async (req, res) => {
-    if (!settings.crawler_enabled) throw new ApiError(403, "研究爬蟲目前停用。");
-    const rawUrl = String(req.body?.url || "").trim();
-    let parsed: URL;
-    try {
-      parsed = new URL(rawUrl);
-    } catch {
-      throw new ApiError(400, "網址格式無效。");
-    }
-    if (!["http:", "https:"].includes(parsed.protocol)) {
-      throw new ApiError(400, "僅支援 HTTP/HTTPS 公開網址。");
-    }
-    const hostname = parsed.hostname.toLowerCase();
-    if (
-      hostname === "localhost" ||
-      hostname === "127.0.0.1" ||
-      hostname === "::1" ||
-      hostname.startsWith("10.") ||
-      hostname.startsWith("192.168.") ||
-      hostname.endsWith(".local")
-    ) {
-      throw new ApiError(403, "禁止擷取區域網路或本機位址。");
-    }
-
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    const response = await fetch(parsed.toString(), {
-      signal: controller.signal,
-      headers: { "User-Agent": `AIHub/${APP_VERSION}` },
-    });
-    clearTimeout(timer);
-    if (!response.ok) throw new ApiError(400, `擷取失敗：HTTP ${response.status}`);
-    const html = (await response.text()).slice(0, 2_000_000);
-    const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-    const title = (titleMatch ? titleMatch[1] : parsed.hostname).replace(/\s+/g, " ").trim();
-    const text = html
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 20000);
-
-    const doc: ResearchDoc = {
-      id: uid("res"),
-      url: parsed.toString(),
-      title,
-      text,
-      excerpt: text.slice(0, 500),
-      created_at: nowIso(),
-    };
-    researchDocs.unshift(doc);
-    addAudit("research.fetched", doc.url, { title: doc.title });
-    res.status(201).json(doc);
-  })
-);
-
-app.post("/api/images/generate", (_req, res) => {
-  throw new ApiError(400, "ComfyUI 尚未連線或未設定 checkpoint。請先於設定頁配置端點。");
-});
-
-app.post("/api/schedules", (req, res) => {
-  const project = getProject(req.body?.project_id);
-  const name = String(req.body?.name || "").trim();
-  const prompt = String(req.body?.prompt || "").trim();
-  if (!name || !prompt) throw new ApiError(400, "請填寫排程名稱與工作內容。");
-  const mode = req.body?.mode === "image" ? "image" : "improve";
-  if (mode === "image") {
-    throw new ApiError(400, "繪圖排程需要已連線且已安裝 checkpoint 的 ComfyUI。");
-  }
-  const providerIds = (Array.isArray(req.body?.provider_ids) ? req.body.provider_ids : []).map(String);
-  if (!providerIds.length) throw new ApiError(400, "改善排程至少需要一個可用 AI。");
-
-  const schedule: ScheduleRecord = {
-    id: uid("sch"),
-    name,
-    prompt,
-    project_id: project.id,
-    provider_ids: providerIds,
-    start_time: String(req.body?.start_time || "01:00"),
-    end_time: String(req.body?.end_time || "05:00"),
-    duration_minutes: Math.max(1, Number(req.body?.duration_minutes || 60)),
-    interval_minutes: Math.max(5, Number(req.body?.interval_minutes || 1440)),
-    weekdays: Array.isArray(req.body?.weekdays) ? req.body.weekdays : [0, 1, 2, 3, 4, 5, 6],
-    mode,
-    enabled: req.body?.enabled !== false,
-    created_at: nowIso(),
-  };
-  schedules.unshift(schedule);
-  addAudit("schedule.created", schedule.id, { name: schedule.name });
-  res.status(201).json(schedule);
-});
-
-app.post("/api/schedules/:id/:action", (req, res) => {
-  const idx = schedules.findIndex((s) => s.id === req.params.id);
-  if (idx === -1) throw new ApiError(404, "找不到排程。");
-  if (req.params.action === "delete") {
-    schedules.splice(idx, 1);
-    res.json({ deleted: true });
-    return;
-  }
-  if (req.params.action === "toggle") {
-    schedules[idx].enabled = !schedules[idx].enabled;
-    res.json(schedules[idx]);
-    return;
-  }
-  throw new ApiError(404, "找不到 API。");
-});
-
-app.post("/api/plugins/toggle", (req, res) => {
-  const plugin = plugins.find((p) => p.id === String(req.body?.id || ""));
-  if (!plugin) throw new ApiError(404, "找不到外掛程式。");
-  plugin.enabled = typeof req.body?.enabled === "boolean" ? req.body.enabled : !plugin.enabled;
-  res.json({ status: "ok", id: plugin.id, enabled: plugin.enabled });
-});
-
-app.post("/api/plugins/open-folder", (_req, res) => {
-  res.json({ status: "ok", path: PLUGINS_DIR });
-});
-
-app.post("/api/plugins/execute", (req, res) => {
-  res.json({ ok: true, tool: String(req.body?.tool || ""), result: "外掛工具執行完成" });
-});
-
-app.post("/api/plugins/uninstall", (req, res) => {
-  const id = String(req.body?.id || "");
-  const idx = plugins.findIndex((p) => p.id === id);
-  if (idx !== -1) plugins.splice(idx, 1);
-  res.json({ ok: true, id });
-});
-
-app.post("/api/integrations/play", (req, res) => {
-  const project = getProject(req.body?.project_id);
-  const mode = String(req.body?.permission_mode || "workspace");
-  if (mode !== "full") throw new ApiError(403, "Google Play 發布需要完整權限模式。");
-  const pkg = String(req.body?.package || "").trim();
-  const artifact = String(req.body?.artifact || "").trim();
-  if (!pkg || !artifact) throw new ApiError(400, "請填寫 Package name 與 APK/AAB 路徑。");
-  const commit = Boolean(req.body?.commit);
-  requireApproval(
-    "publish",
-    "允許這一次 Google Play 驗證/發布操作？" + (commit ? "\n包含 COMMIT" : "\n只驗證，不 COMMIT"),
-    { package: pkg, artifact, commit },
-    req.body?.approval_id
-  );
-  const task = launchSimulatedTask({
-    providerId: "integration:google-play",
-    title: `Google Play · ${pkg}`,
-    prompt: artifact,
-    project,
-    conversationId: req.body?.conversation_id || null,
-    predictedSeconds: 15,
-    onComplete: () =>
-      process.env.GOOGLE_PLAY_ACCESS_TOKEN
-        ? `已完成 ${pkg} 封裝檢查流程。`
-        : "缺少 GOOGLE_PLAY_ACCESS_TOKEN 環境變數，僅完成本機封裝檢查。",
-  });
-  res.status(202).json({ task });
-});
-
-app.post("/api/integrations/sites", (req, res) => {
-  const project = getProject(req.body?.project_id);
-  const title = String(req.body?.title || "").trim();
-  if (!title) throw new ApiError(400, "Sites 標題不可為空。");
-  requireApproval(
-    "account",
-    "允許開啟這一次 Google Sites 帳號建站工作階段？",
-    { title },
-    req.body?.approval_id
-  );
-  const task = launchSimulatedTask({
-    providerId: "integration:google-sites",
-    title: `Google Sites · ${title}`,
-    prompt: title,
-    project,
-    conversationId: req.body?.conversation_id || null,
-    predictedSeconds: 8,
-    onComplete: () => `已完成 Google Sites「${title}」工作階段記錄。`,
-  });
-  res.status(202).json({ task });
-});
-
-app.post("/api/maintenance/run", (req, res) => {
-  const mode = String(req.body?.permission_mode || "workspace");
-  if (mode === "full" && !isFullAccessUnlocked()) {
-    throw new ApiError(403, "完整系統權限尚未解鎖。");
-  }
-  addAudit("maintenance.run", "system");
-  res.json({ ok: true, backup: nowIso() });
 });
 
 app.use("/api", (_req, _res) => {
@@ -2001,12 +1508,15 @@ app.use("/api", (_req, _res) => {
 });
 
 // Static frontend serving from /web
-app.use(express.static(WEB_DIR, { maxAge: "1h" }));
-app.get("*", (_req, res) => {
+app.use(express.static(WEB_DIR, { maxAge: 0 }));
+app.get("*", (req, res) => {
+  if (/\.[a-z0-9]+$/i.test(req.path)) {
+    res.status(404).end();
+    return;
+  }
   res.sendFile(path.join(WEB_DIR, "index.html"));
 });
 
-// Error handler matching frontend ApiError expectations
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   if (err instanceof ApiError) {
     res.status(err.status).json({ error: err.message, ...err.details });

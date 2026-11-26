@@ -1,0 +1,5 @@
+{
+  "name": "AI Hub",
+  "description": "多模型 AI 工作台：支援十大廠家分類切換、自動跟進新模型、對話即時科幻節點網路、AI 自建 Skill 技能工坊，以及本機電腦檔案與 Google Drive 雲端硬碟讀取。",
+  "requestFramePermissions": []
+}
