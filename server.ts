@@ -2,6 +2,8 @@ import express, { Request, Response, NextFunction } from "express";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { loadLocalState, saveLocalState } from "./lib/local_state.js";
+import { chatWithOllama, listOllamaModels } from "./lib/ollama_local.js";
 import {
   buildExecutionSteps,
   consumeUsage,
@@ -56,11 +58,12 @@ import {
   summarizeExternalFile,
 } from "./lib/external_files.js";
 
-const APP_VERSION = "0.4.0";
+const APP_VERSION = JSON.parse(fs.readFileSync(path.join(process.cwd(), "package.json"), "utf-8")).version as string;
 const PORT = Number(process.env.PORT || 3000);
-const HOST = process.env.HOST || "0.0.0.0";
+const HOST = process.env.HOST || "127.0.0.1";
 const ROOT_DIR = process.cwd();
 const WEB_DIR = path.join(ROOT_DIR, "web");
+const STATE_FILE = path.join(path.resolve(process.env.AIHUB_DATA_DIR || path.join(ROOT_DIR, "data")), "workspace-state.json");
 
 class ApiError extends Error {
   status: number;
@@ -124,8 +127,24 @@ const uid = (prefix = "id"): string => `${prefix}_${crypto.randomUUID().replace(
 
 // --- In-memory State Store ---
 const activeTaskTimers = new Map<string, NodeJS.Timeout[]>();
+const activeOllamaRequests = new Map<string, AbortController>();
+let discoveredOllamaModels = new Set<string>();
 
 let switchableModels: SwitchableModel[] = filterRecentModels(createDefaultModels(), nowIso(), RECENT_MODEL_WINDOW_DAYS);
+const demoModel: SwitchableModel = {
+  id: "local/workspace-demo",
+  label: "本機工作區示範",
+  short_label: "本機示範",
+  family: "Custom",
+  provider_group: "shared",
+  kind: "local",
+  available: true,
+  detail: "僅供流程測試，不執行模型推論",
+  context_k: 16,
+  released_at: nowIso().slice(0, 10),
+  cost_weight: 1,
+};
+const visibleModels = () => [...switchableModels, demoModel];
 const modelDiscoveryLog: ModelDiscoveryEvent[] = [];
 const modelTracker = {
   last_checked_at: nowIso(),
@@ -138,31 +157,80 @@ const modelTracker = {
 
 let usageState: UsageState = createInitialUsageState(nowIso());
 
-const defaultProjectId = uid("proj");
-const projects: Project[] = [
-  {
-    id: defaultProjectId,
-    name: path.basename(ROOT_DIR) || "ai-hub",
-    path: ROOT_DIR,
-    created_at: nowIso(),
-  },
-];
+type StoredState = {
+  version: 1;
+  projectId: string;
+  conversations: Conversation[];
+  messages: [string, ChatMessage[]][];
+  tasks: TaskRecord[];
+  usage: UsageState;
+  feedback: { task_id: string; success: boolean; note: string; created_at: string }[];
+};
 
+const savedState = loadLocalState<StoredState>(STATE_FILE, (value) => {
+  const state = value as Partial<StoredState> | null;
+  if (state?.version !== 1 || typeof state.projectId !== "string" ||
+      !Array.isArray(state.conversations) || !Array.isArray(state.messages) ||
+      !Array.isArray(state.tasks) || !Array.isArray(state.feedback) ||
+      !state.usage || !Array.isArray(state.usage.windows)) {
+    throw new Error("不支援的本機資料格式");
+  }
+  return state as StoredState;
+});
+const defaultProjectId = savedState?.projectId ?? uid("proj");
+const projects: Project[] = [{
+  id: defaultProjectId,
+  name: path.basename(ROOT_DIR) || "ai-hub",
+  path: ROOT_DIR,
+  created_at: nowIso(),
+}];
 const defaultConversationId = uid("conv");
-const conversations: Conversation[] = [
-  {
-    id: defaultConversationId,
-    project_id: defaultProjectId,
-    title: "新對話",
-    archived: false,
-    created_at: nowIso(),
-    updated_at: nowIso(),
-  },
-];
+const conversations: Conversation[] = savedState?.conversations ?? [{
+  id: defaultConversationId,
+  project_id: defaultProjectId,
+  title: "新對話",
+  archived: false,
+  created_at: nowIso(),
+  updated_at: nowIso(),
+}];
+const messagesByConversation = new Map<string, ChatMessage[]>(
+  savedState?.messages ?? [[defaultConversationId, []]]
+);
+const activeStatuses = ["queued", "running", "cancelling"];
+const tasks: TaskRecord[] = savedState?.tasks ?? [];
+const taskFeedbackHistory: StoredState["feedback"] = savedState?.feedback ?? [];
+if (savedState) usageState = savedState.usage;
 
-const messagesByConversation = new Map<string, ChatMessage[]>([[defaultConversationId, []]]);
-const tasks: TaskRecord[] = [];
-const taskFeedbackHistory: Array<{ task_id: string; success: boolean; note: string; created_at: string }> = [];
+function finishStoppedTask(task: TaskRecord, status: "cancelled" | "failed", reason: string) {
+  stopTaskWork(task.id);
+  task.status = status;
+  task.stage = reason;
+  task.error = status === "failed" ? reason : null;
+  task.completed_at = nowIso();
+  for (const step of task.steps) {
+    if (step.status === "running") {
+      step.status = "error";
+      step.completed_at = task.completed_at;
+    }
+  }
+}
+
+function persistWorkspace() {
+  saveLocalState(STATE_FILE, {
+    version: 1,
+    projectId: defaultProjectId,
+    conversations,
+    messages: [...messagesByConversation.entries()],
+    tasks,
+    usage: usageState,
+    feedback: taskFeedbackHistory,
+  } satisfies StoredState);
+}
+
+for (const task of tasks) {
+  if (activeStatuses.includes(task.status)) finishStoppedTask(task, "failed", "程式重啟，任務已中斷");
+}
+persistWorkspace();
 
 // --- Security & Path Confinement Helpers ---
 function pathInside(candidate: string, baseDir: string): boolean {
@@ -175,7 +243,9 @@ function scopedPath(rawPath: string, baseDir: string): string {
   const resolvedBase = path.resolve(baseDir);
   const trimmed = String(rawPath || "").trim();
   const resolved = trimmed ? path.resolve(resolvedBase, trimmed) : resolvedBase;
-  if (!pathInside(resolved, resolvedBase)) {
+  const stateName = path.basename(STATE_FILE);
+  const reserved = path.basename(resolved) === stateName || path.basename(resolved).startsWith(stateName + ".");
+  if (reserved || !pathInside(resolved, resolvedBase)) {
     throw new ApiError(403, "存取路徑超出目前專案工作區範圍。");
   }
   return resolved;
@@ -343,10 +413,7 @@ function getKnownProjectFiles(projectPath: string): string[] {
 function ensureProjectSeedSkills(project: Project): void {
   const skillsRoot = path.resolve(project.path, ".aihub", "skills");
   try {
-    if (fs.existsSync(skillsRoot)) {
-      const existing = fs.readdirSync(skillsRoot, { withFileTypes: true }).filter((d) => d.isDirectory());
-      if (existing.length > 0) return;
-    }
+    if (fs.existsSync(skillsRoot)) return;
     fs.mkdirSync(skillsRoot, { recursive: true });
     const seeds = createSeedSkills(project.name, nowIso());
     for (const seed of seeds) {
@@ -502,13 +569,14 @@ async function discoverAndFollowNewModels(options: { manual: boolean; includeFal
 }
 
 // Automatically sync real live 30-day releases on startup and every 10 minutes
-discoverAndFollowNewModels({ manual: false, includeFallback: false }).catch(() => {});
-setInterval(() => {
-  discoverAndFollowNewModels({ manual: false, includeFallback: false }).catch(() => {});
-}, 10 * 60 * 1000);
+if (process.env.AIHUB_AUTO_MODEL_SYNC === "1") {
+  const sync = () => discoverAndFollowNewModels({ manual: false, includeFallback: false }).catch(() => {});
+  sync();
+  setInterval(sync, 10 * 60 * 1000).unref();
+}
 
 function findModel(id: string): SwitchableModel | undefined {
-  return switchableModels.find((m) => m.id === id);
+  return visibleModels().find((m) => m.id === id);
 }
 
 // --- Task Runner with Autonomous Skill Creation + Local/Drive File Reading ---
@@ -518,6 +586,12 @@ function clearTaskTimers(taskId: string): void {
     timers.forEach((t) => clearTimeout(t));
     activeTaskTimers.delete(taskId);
   }
+}
+
+function stopTaskWork(taskId: string) {
+  clearTaskTimers(taskId);
+  activeOllamaRequests.get(taskId)?.abort();
+  activeOllamaRequests.delete(taskId);
 }
 
 function listWorkspaceTopEntries(projectPath: string): string[] {
@@ -569,7 +643,7 @@ function buildWorkspaceReply(params: {
     try {
       const resolved = scopedPath(filePath, params.project.path);
       const stat = fs.statSync(resolved);
-      if (stat.isFile()) {
+      if (stat.isFile() && stat.size <= 2_000_000) {
         const text = fs.readFileSync(resolved, "utf-8");
         const lines = text.split(/\r?\n/).length;
         return `- [專案工作區] \`${path.relative(params.project.path, resolved)}\`（${lines} 行，${stat.size} bytes）`;
@@ -586,13 +660,13 @@ function buildWorkspaceReply(params: {
 
   parts.push(
     params.collaboration
-      ? `**多模型協作完成**（${providerLabel}）`
-      : `**${providerLabel} 已完成分析與回覆**`
+      ? `**多模型流程示範**（${providerLabel}）`
+      : `**本機流程示範**（${providerLabel}）`
   );
 
   if (params.appliedSkills.length > 0) {
     parts.push(
-      `**已套用 Skill（${params.appliedSkills.length} 項）**：${params.appliedSkills
+      `**已選取 Skill（${params.appliedSkills.length} 項）**：${params.appliedSkills
         .map((s) => `\`${s.name}\``)
         .join("、")}`
     );
@@ -600,13 +674,13 @@ function buildWorkspaceReply(params: {
 
   const allFileLines = [...externalSummaries, ...fileSummaries];
   if (allFileLines.length > 0) {
-    parts.push(`**已讀取檔案（${allFileLines.length} 項）**：\n${allFileLines.join("\n")}`);
+    parts.push(`**檔案摘要（${allFileLines.length} 項）**：\n${allFileLines.join("\n")}`);
   } else if (params.workspaceEntries.length > 0) {
     parts.push(`**工作區結構**：${params.workspaceEntries.join("、")}`);
   }
 
   parts.push(
-    `**處理結論**\n針對「${params.prompt.slice(0, 160)}${params.prompt.length > 160 ? "…" : ""}」，已完成所有前置讀取與推論步驟（消耗 **${params.usageCost} 點**，可展開上方思考步驟查看細節）。`
+    `**處理結論**\n針對「${params.prompt.slice(0, 160)}${params.prompt.length > 160 ? "…" : ""}」，以上是本機整理結果；並未呼叫模型或修改你的工作檔案。扣除的是 **${params.usageCost} 點示範額度**，不代表 API 用量。`
   );
 
   return parts.join("\n\n");
@@ -682,7 +756,7 @@ function launchStepTask(params: {
     conversation_id: params.conversationId,
     project_id: params.project.id,
     status: "running",
-    stage: steps[0]?.title || "執行中",
+    stage: "示範中",
     progress: Math.round(100 / Math.max(1, steps.length + 1)),
     steps,
     usage_cost: params.usageCost,
@@ -691,6 +765,7 @@ function launchStepTask(params: {
     created_at: startedAt,
     error: null,
     metadata: {
+      execution_mode: "local_demo",
       selected_files: params.selectedFiles,
       external_files: params.externalFiles.map((f) => ({ name: f.name, source: f.source })),
       applied_skills: params.appliedSkills.map((s) => s.slug),
@@ -698,165 +773,109 @@ function launchStepTask(params: {
     },
   };
 
-  tasks.unshift(task);
-
   const timers: NodeJS.Timeout[] = [];
   const startMs = Date.now();
-  const graphFiles = getKnownProjectFiles(params.project.path);
-  const targetFiles = [
-    ...params.appliedSkills.map((s) => s.relative_path),
-    ...params.externalFiles.map((f) => `${f.source === "google_drive" ? "drive" : "local"}/${f.name}`),
-    ...params.selectedFiles.map((f) => path.relative(params.project.path, scopedPath(f, params.project.path)).replace(/\\/g, "/")),
-  ];
-  const visualTargets = targetFiles.length ? targetFiles : graphFiles.slice(0, 4);
-
-  if (visualTargets[0]) {
-    broadcastVisualEvent({
-      type: "read",
-      filePath: visualTargets[0],
-      charCount: 0,
-      source: "cli-task",
-      modelLabel: primaryModelLabel,
-    });
-  }
-
   steps.forEach((step, idx) => {
     const finishAtMs = (idx + 1) * stepIntervalMs;
     const timer = setTimeout(() => {
-      if (task.status === "cancelled" || task.status === "cancelling") return;
-      const now = nowIso();
-      const stepStartMs = step.started_at ? new Date(step.started_at).getTime() : startMs + idx * stepIntervalMs;
-      step.status = "done";
-      step.completed_at = now;
-      step.duration_ms = Math.max(120, Date.now() - stepStartMs);
+      if (task.status !== "running") return;
+      try {
+        const now = nowIso();
+        const stepStartMs = step.started_at ? new Date(step.started_at).getTime() : startMs + idx * stepIntervalMs;
+        step.status = "done";
+        step.completed_at = now;
+        step.duration_ms = Math.max(120, Date.now() - stepStartMs);
 
-      if (plannedSkill) {
-        if (idx === 1) {
-          broadcastVisualEvent({
-            type: "read",
-            filePath: graphFiles[0] || "server.ts",
-            charCount: 0,
-            source: "skill-scan",
-            modelLabel: primaryModelLabel,
-          });
-        } else if (idx === 3) {
-          // Actually write SKILL.md to disk on step 4!
-          persistProjectSkill(params.project, plannedSkill.slug, plannedSkill.content);
-          broadcastVisualEvent({
-            type: "add",
-            filePath: plannedSkill.relative_path,
-            charCount: plannedSkill.content.length,
-            source: "skill-write",
-            modelLabel: primaryModelLabel,
-          });
-        } else if (idx === 4) {
-          broadcastVisualEvent({
-            type: "read",
-            filePath: plannedSkill.relative_path,
-            charCount: 0,
-            source: "skill-verify",
-            modelLabel: primaryModelLabel,
-          });
-        }
-      } else {
-        const stepFile = visualTargets[idx % Math.max(1, visualTargets.length)] || "server.ts";
-        if (idx <= 2) {
-          broadcastVisualEvent({
-            type: "read",
-            filePath: stepFile,
-            charCount: 0,
-            source: "cli-step",
-            modelLabel: primaryModelLabel,
-          });
-        } else if (idx === 3) {
-          broadcastVisualEvent({
-            type: "add",
-            filePath: stepFile,
-            charCount: 220 + (params.prompt.length % 180),
-            source: "cli-step",
-            modelLabel: primaryModelLabel,
-          });
-        }
-      }
-
-      const nextStep = steps[idx + 1];
-      if (nextStep) {
-        nextStep.status = "running";
-        nextStep.started_at = now;
-        task.stage = nextStep.title;
-        task.progress = Math.min(95, Math.round(((idx + 1) / steps.length) * 100));
-      } else {
-        task.progress = 100;
-        task.stage = "已完成";
-        task.status = "completed";
-        task.completed_at = now;
-        const totalDurationMs = Math.max(400, Date.now() - startMs);
-
-        if (plannedSkill) {
-          const saved = persistProjectSkill(params.project, plannedSkill.slug, plannedSkill.content);
-          const reply = [
-            `**已為你自動建立專屬 Skill：「${saved.name}」**`,
-            `- 檔案位置：\`${saved.relative_path}\``,
-            `- 技能分類：**${SKILL_CATEGORIES[saved.category].label}** · 觸發詞：${saved.triggers.map((t) => `\`${t}\``).join("、")}`,
-            `- 摘要說明：${saved.description}`,
-            `你可以在下方直接點選 **「在技能庫編輯」** 檢視完整 \`SKILL.md\` 內容，或點擊 **「立即掛載到對話」** 開始套用此技能。`,
-          ].join("\n\n");
-
-          appendAssistantMessage(params.conversationId, params.providerId, reply, {
-            task_id: taskId,
-            model_ids: params.modelIds,
-            model_labels: params.modelLabels,
-            usage_cost: params.usageCost,
-            created_skill: {
-              slug: saved.slug,
-              name: saved.name,
-              category: saved.category,
-              relative_path: saved.relative_path,
-              triggers: saved.triggers,
-            },
-            thinking: {
-              task_id: taskId,
-              steps: steps.map((s) => ({ ...s })),
-              total_duration_ms: totalDurationMs,
-              model_labels: params.modelLabels,
-              usage_cost: params.usageCost,
-            },
-          });
+        const nextStep = steps[idx + 1];
+        if (nextStep) {
+          nextStep.status = "running";
+          nextStep.started_at = now;
+          task.stage = "示範中";
+          task.progress = Math.min(95, Math.round(((idx + 1) / steps.length) * 100));
         } else {
-          const reply = buildWorkspaceReply({
-            prompt: params.prompt,
-            modelLabels: params.modelLabels,
-            project: params.project,
-            selectedFiles: params.selectedFiles,
-            externalFiles: params.externalFiles,
-            appliedSkills: params.appliedSkills,
-            workspaceEntries,
-            collaboration: params.collaboration,
-            usageCost: params.usageCost,
-          });
+          task.progress = 100;
+          task.stage = "示範完成";
+          task.status = "completed";
+          task.completed_at = now;
+          const totalDurationMs = Math.max(400, Date.now() - startMs);
 
-          appendAssistantMessage(params.conversationId, params.providerId, reply, {
-            task_id: taskId,
-            model_ids: params.modelIds,
-            model_labels: params.modelLabels,
-            usage_cost: params.usageCost,
-            applied_skills: params.appliedSkills.map((s) => ({ slug: s.slug, name: s.name })),
-            thinking: {
+          if (plannedSkill) {
+            const { filePath } = resolveSafeSkillFilePath(params.project.path, plannedSkill.slug);
+            if (fs.existsSync(filePath)) throw new Error("同名 Skill 已存在，未覆寫。");
+            const saved = persistProjectSkill(params.project, plannedSkill.slug, plannedSkill.content);
+            broadcastVisualEvent({ type: "add", filePath: saved.relative_path, charCount: saved.content.length, source: "skill-write" });
+            const reply = [
+              `**已用本機範本建立 Skill：「${saved.name}」**`,
+              `- 檔案位置：\`${saved.relative_path}\``,
+              `- 技能分類：**${SKILL_CATEGORIES[saved.category].label}** · 觸發詞：${saved.triggers.map((t) => `\`${t}\``).join("、")}`,
+              `- 摘要說明：${saved.description}`,
+              `你可以在下方直接點選 **「在技能庫編輯」** 檢視完整 \`SKILL.md\` 內容，或點擊 **「立即掛載到對話」** 開始套用此技能。`,
+            ].join("\n\n");
+
+            appendAssistantMessage(params.conversationId, params.providerId, reply, {
               task_id: taskId,
-              steps: steps.map((s) => ({ ...s })),
-              total_duration_ms: totalDurationMs,
+              model_ids: params.modelIds,
               model_labels: params.modelLabels,
               usage_cost: params.usageCost,
-            },
-          });
-        }
+              execution_mode: "local_demo",
+              created_skill: {
+                slug: saved.slug,
+                name: saved.name,
+                category: saved.category,
+                relative_path: saved.relative_path,
+                triggers: saved.triggers,
+              },
+              thinking: {
+                task_id: taskId,
+                steps: steps.map((s) => ({ ...s })),
+                total_duration_ms: totalDurationMs,
+                model_labels: params.modelLabels,
+                usage_cost: params.usageCost,
+              },
+            });
+          } else {
+            const reply = buildWorkspaceReply({
+              prompt: params.prompt,
+              modelLabels: params.modelLabels,
+              project: params.project,
+              selectedFiles: params.selectedFiles,
+              externalFiles: params.externalFiles,
+              appliedSkills: params.appliedSkills,
+              workspaceEntries,
+              collaboration: params.collaboration,
+              usageCost: params.usageCost,
+            });
 
-        clearTaskTimers(taskId);
+            appendAssistantMessage(params.conversationId, params.providerId, reply, {
+              task_id: taskId,
+              model_ids: params.modelIds,
+              model_labels: params.modelLabels,
+              usage_cost: params.usageCost,
+              execution_mode: "local_demo",
+              applied_skills: params.appliedSkills.map((s) => ({ slug: s.slug, name: s.name })),
+              thinking: {
+                task_id: taskId,
+                steps: steps.map((s) => ({ ...s })),
+                total_duration_ms: totalDurationMs,
+                model_labels: params.modelLabels,
+                usage_cost: params.usageCost,
+              },
+            });
+          }
+
+          clearTaskTimers(taskId);
+          persistWorkspace();
+        }
+      } catch (error) {
+        console.error("[AI Hub task]", error);
+        finishStoppedTask(task, "failed", error instanceof Error ? error.message : "本機任務失敗");
+        try { persistWorkspace(); } catch (saveError) { console.error("[AI Hub save]", saveError); }
       }
     }, finishAtMs);
     timers.push(timer);
   });
 
+  tasks.unshift(task);
   activeTaskTimers.set(taskId, timers);
   return task;
 }
@@ -908,15 +927,17 @@ app.get("/api/bootstrap", (_req, res) => {
   const project = projects[0];
   res.json({
     version: APP_VERSION,
+    execution_mode: "local_demo",
     projects,
     conversations: conversations.filter((c) => !c.archived),
-    models: switchableModels,
-    vendor_groups: groupModelsByVendor(switchableModels),
+    models: visibleModels(),
+    vendor_groups: groupModelsByVendor(visibleModels()),
     vendor_catalog: MODEL_VENDOR_META,
     model_tracker: { ...modelTracker },
     discovery_log: modelDiscoveryLog.slice(0, 15),
     usage: getUsagePayload(),
     skills: listProjectSkills(project),
+    ollama_supported: true,
     skill_categories: SKILL_CATEGORIES,
     tasks: tasks.filter((t) => ["queued", "running", "cancelling"].includes(t.status)),
   });
@@ -929,13 +950,14 @@ app.get("/api/usage", (_req, res) => {
 
 app.post("/api/usage/reset", (_req, res) => {
   usageState = createInitialUsageState(nowIso());
+  persistWorkspace();
   res.json(getUsagePayload());
 });
 
 app.get("/api/models", (_req, res) => {
   res.json({
-    models: switchableModels,
-    vendor_groups: groupModelsByVendor(switchableModels),
+    models: visibleModels(),
+    vendor_groups: groupModelsByVendor(visibleModels()),
     vendor_catalog: MODEL_VENDOR_META,
     tracker: { ...modelTracker },
     discovery_log: modelDiscoveryLog.slice(0, 15),
@@ -945,19 +967,23 @@ app.get("/api/models", (_req, res) => {
 app.post(
   "/api/models/sync",
   wrap(async (_req, res) => {
-    const result = await discoverAndFollowNewModels({ manual: true, includeFallback: true });
+    const result = await discoverAndFollowNewModels({ manual: true, includeFallback: false });
     res.json({
       ...result,
-      vendor_groups: groupModelsByVendor(result.models),
+      models: visibleModels(),
+      vendor_groups: groupModelsByVendor(visibleModels()),
     });
   })
 );
 
 app.post("/api/models/register", (req, res) => {
   const rawId = String(req.body?.id || "").trim();
-  const rawLabel = String(req.body?.label || rawId).trim();
+  const rawLabel = String(req.body?.label || rawId).trim() || rawId;
   const rawFamily = req.body?.family ? String(req.body.family).trim() : null;
   if (!rawId) throw new ApiError(400, "請輸入模型 ID（例如 google/gemini-4-neon 或 openai/gpt-6.2-astra-pro）。");
+  if (rawId === demoModel.id) throw new ApiError(400, "這個 ID 保留給本機示範。");
+  const context = Number(req.body?.context_k ?? 256);
+  if (!Number.isFinite(context)) throw new ApiError(400, "上下文長度必須是數字。");
   const family = inferModelFamily(`${rawId} ${rawLabel}`, rawFamily);
   const incoming: SwitchableModel = {
     id: rawId,
@@ -967,8 +993,8 @@ app.post("/api/models/register", (req, res) => {
     provider_group: inferProviderGroup(family),
     kind: "cloud",
     available: true,
-    detail: "手動加入的最新模型 · 可立即切換",
-    context_k: Math.max(16, Math.min(2000, Number(req.body?.context_k || 256))),
+    detail: "手動加入的目錄項目 · 不代表模型已連線",
+    context_k: Math.max(16, Math.min(2000, context)),
     released_at: nowIso().slice(0, 10),
     source: "manual-register",
     cost_weight: 1,
@@ -978,8 +1004,8 @@ app.post("/api/models/register", (req, res) => {
   switchableModels = merged.models;
   res.status(201).json({
     added: merged.added,
-    models: switchableModels,
-    vendor_groups: groupModelsByVendor(switchableModels),
+    models: visibleModels(),
+    vendor_groups: groupModelsByVendor(visibleModels()),
     tracker: { ...modelTracker },
     discovery_log: modelDiscoveryLog.slice(0, 15),
   });
@@ -1308,6 +1334,7 @@ app.post("/api/conversations", (req, res) => {
   };
   conversations.unshift(conv);
   messagesByConversation.set(conv.id, []);
+  persistWorkspace();
   res.status(201).json(conv);
 });
 
@@ -1316,6 +1343,18 @@ app.delete("/api/conversations/:id", (req, res) => {
   if (idx === -1) throw new ApiError(404, "找不到對話。");
   const [removed] = conversations.splice(idx, 1);
   messagesByConversation.delete(removed.id);
+  for (let taskIndex = tasks.length - 1; taskIndex >= 0; taskIndex--) {
+    if (tasks[taskIndex].conversation_id === removed.id) {
+      const task = tasks[taskIndex];
+      finishStoppedTask(task, "cancelled", "對話已刪除");
+      tasks.splice(taskIndex, 1);
+    }
+  }
+  const taskIds = new Set(tasks.map(task => task.id));
+  for (let index = taskFeedbackHistory.length - 1; index >= 0; index--) {
+    if (!taskIds.has(taskFeedbackHistory[index].task_id)) taskFeedbackHistory.splice(index, 1);
+  }
+  persistWorkspace();
   res.json({ deleted: true });
 });
 
@@ -1328,7 +1367,7 @@ app.get("/api/files", (req, res) => {
   }
   const entries = fs
     .readdirSync(target, { withFileTypes: true })
-    .filter((d) => d.name !== "node_modules" && d.name !== ".git" && d.name !== "dist")
+    .filter((d) => !["node_modules", ".git", "dist", "data", "runtime"].includes(d.name) && !d.name.startsWith(path.basename(STATE_FILE)))
     .map((d) => {
       const fullPath = path.join(target, d.name);
       try {
@@ -1377,36 +1416,119 @@ app.get("/api/file", (req, res) => {
   });
 });
 
+// Local provider is opt-in. Only chat text from this conversation is sent.
+app.get("/api/ollama/models", wrap(async (_req, res) => {
+  try {
+    discoveredOllamaModels = new Set(await listOllamaModels());
+    res.json({ models: [...discoveredOllamaModels] });
+  } catch {
+    discoveredOllamaModels.clear();
+    throw new ApiError(503, "找不到本機 Ollama。請先啟動 Ollama，再重新整理模型清單。");
+  }
+}));
+
+function startOllamaTask(conversation: Conversation, model: string, prompt: string) {
+  if (!discoveredOllamaModels.has(model)) throw new ApiError(400, "請先連線並選擇已安裝的 Ollama 模型。");
+  if (tasks.some(task => task.conversation_id === conversation.id && task.metadata.execution_mode === "ollama_local" && activeStatuses.includes(task.status))) {
+    throw new ApiError(409, "此對話已有 Ollama 任務，請等它完成或先停止。");
+  }
+  const startedAt = nowIso();
+  const task: TaskRecord = {
+    id: uid("task"), provider_id: model, model_ids: [model], model_labels: [`Ollama · ${model}`],
+    title: model, prompt, conversation_id: conversation.id, project_id: conversation.project_id,
+    status: "running", stage: "等待本機 Ollama 回覆", progress: 0, steps: [], usage_cost: 0,
+    started_at: startedAt, completed_at: null, created_at: startedAt, error: null,
+    metadata: { execution_mode: "ollama_local" },
+  };
+  const message: ChatMessage = {
+    id: uid("msg"), conversation_id: conversation.id, role: "user", content: prompt, provider_id: model,
+    created_at: startedAt, metadata: { execution_mode: "ollama_local", task_id: task.id },
+  };
+  const list = messagesByConversation.get(conversation.id) ?? [];
+  const completed = new Set(tasks.filter(item => item.conversation_id === conversation.id && item.status === "completed").map(item => item.id));
+  const candidates = list
+    .filter(turn => turn.provider_id === model && turn.metadata.execution_mode === "ollama_local" &&
+      (turn.role === "user" || turn.role === "assistant") && completed.has(String(turn.metadata.task_id)))
+    .slice(-10);
+  const history: Array<{ role: "user" | "assistant"; content: string }> = [];
+  let budget = 24_000;
+  for (const turn of candidates.reverse()) {
+    if (turn.content.length > budget) break;
+    history.unshift({ role: turn.role as "user" | "assistant", content: turn.content });
+    budget -= turn.content.length;
+  }
+  if (history[0]?.role === "assistant") history.shift();
+  history.push({ role: "user", content: prompt });
+  const previous = { title: conversation.title, updated_at: conversation.updated_at };
+  list.push(message);
+  messagesByConversation.set(conversation.id, list);
+  if (conversation.title === "新對話") conversation.title = prompt.slice(0, 24) + (prompt.length > 24 ? "…" : "");
+  conversation.updated_at = startedAt;
+  tasks.unshift(task);
+  try {
+    persistWorkspace();
+  } catch (error) {
+    tasks.shift();
+    list.pop();
+    Object.assign(conversation, previous);
+    throw error;
+  }
+  const controller = new AbortController();
+  activeOllamaRequests.set(task.id, controller);
+  void (async () => {
+    try {
+      const reply = await chatWithOllama(model, history, controller.signal);
+      if (task.status !== "running") return;
+      appendAssistantMessage(conversation.id, model, reply, {
+        task_id: task.id, execution_mode: "ollama_local", model_labels: [`Ollama · ${model}`],
+      });
+      task.status = "completed";
+      task.stage = "本機推論完成";
+      task.progress = 100;
+      task.completed_at = nowIso();
+      persistWorkspace();
+    } catch (error) {
+      if (task.status !== "running" && task.status !== "completed") return;
+      const reason = error instanceof Error && error.name === "TimeoutError"
+        ? "Ollama 回覆逾時。"
+        : error instanceof Error && error.message.startsWith("Ollama")
+          ? error.message : "無法完成本機 Ollama 任務，請確認服務仍在執行。";
+      finishStoppedTask(task, "failed", reason);
+      try { persistWorkspace(); } catch (saveError) { console.error("[AI Hub save]", saveError); }
+    } finally {
+      activeOllamaRequests.delete(task.id);
+    }
+  })();
+  return { message, tasks: [task], usage: getUsagePayload(), usage_cost: 0 };
+}
+
 // --- Chat Execution Route ---
 app.post("/api/run", (req, res) => {
   const prompt = String(req.body?.prompt || "").trim();
   if (!prompt) throw new ApiError(400, "請輸入訊息。");
+  if (prompt.length > 16000) throw new ApiError(400, "訊息長度上限為 16,000 字元。");
 
   const conversationId = String(req.body?.conversation_id || "");
   const conversation = conversations.find((c) => c.id === conversationId);
   if (!conversation) throw new ApiError(400, "找不到對話。");
+  if (req.body?.execution_mode === "ollama_local") {
+    if (["selected_files", "external_files", "skill_slugs"].some(key => Array.isArray(req.body?.[key]) && req.body[key].length)) {
+      throw new ApiError(400, "Ollama 模式只傳送對話文字，請先移除檔案與 Skill。");
+    }
+    res.status(202).json(startOllamaTask(conversation, String(req.body?.ollama_model ?? ""), prompt));
+    return;
+  }
 
   const project = getProject(req.body?.project_id || conversation.project_id);
   const rawProviders: unknown[] = Array.isArray(req.body?.provider_ids) ? req.body.provider_ids : [];
   const providerIds: string[] = [...new Set(rawProviders.map((item) => String(item)).filter(Boolean))];
   if (!providerIds.length) throw new ApiError(400, "請至少選擇一個模型。");
 
-  const resolvedModels: SwitchableModel[] = providerIds.map(
-    (id) =>
-      findModel(id) || {
-        id,
-        label: id,
-        short_label: makeShortLabel(id),
-        family: inferModelFamily(id),
-        provider_group: inferProviderGroup(inferModelFamily(id)),
-        kind: "cloud",
-        available: true,
-        detail: "動態模型",
-        context_k: 256,
-        released_at: nowIso().slice(0, 10),
-        cost_weight: 1,
-      }
-  );
+  const resolvedModels = providerIds.map((id) => {
+    const model = findModel(id);
+    if (!model) throw new ApiError(400, "模型不在目前清單，請重新選擇。");
+    return model;
+  });
 
   const rawFiles: unknown[] = Array.isArray(req.body?.selected_files) ? req.body.selected_files : [];
   const selectedFiles: string[] = rawFiles.slice(0, 16).map((item) => String(item));
@@ -1470,6 +1592,12 @@ app.post("/api/run", (req, res) => {
     usageCost: consumed.costUnits,
   });
 
+  try {
+    persistWorkspace();
+  } catch (error) {
+    finishStoppedTask(createdTask, "failed", "無法儲存本機資料");
+    throw error;
+  }
   res.status(202).json({
     message: userMessage,
     tasks: [createdTask],
@@ -1484,14 +1612,13 @@ app.post("/api/tasks/:id/cancel", (req, res) => {
     res.status(404).json({ cancel_requested: false });
     return;
   }
-  clearTaskTimers(task.id);
-  task.status = "cancelled";
-  task.stage = "已停止";
-  task.completed_at = nowIso();
+  finishStoppedTask(task, "cancelled", "已停止");
+  persistWorkspace();
   res.status(202).json({ cancel_requested: true });
 });
 
 app.post("/api/tasks/:id/feedback", (req, res) => {
+  if (!tasks.some(task => task.id === req.params.id)) throw new ApiError(404, "找不到任務。");
   if (typeof req.body?.success !== "boolean") throw new ApiError(400, "缺少 success。");
   const entry = {
     task_id: req.params.id,
@@ -1500,6 +1627,7 @@ app.post("/api/tasks/:id/feedback", (req, res) => {
     created_at: nowIso(),
   };
   taskFeedbackHistory.push(entry);
+  persistWorkspace();
   res.json(entry);
 });
 
@@ -1518,6 +1646,10 @@ app.get("*", (req, res) => {
 });
 
 app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  if (err instanceof SyntaxError && (err as { status?: number }).status === 400) {
+    res.status(400).json({ error: "請提供有效的 JSON。" });
+    return;
+  }
   if (err instanceof ApiError) {
     res.status(err.status).json({ error: err.message, ...err.details });
     return;

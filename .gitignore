@@ -8,3 +8,11 @@ training/cache/
 .build/
 *.log
 *.tmp
+
+# Node.js build and package outputs
+node_modules/
+dist/
+AIHub-Windows/
+AIHub-Windows-x64.zip
+Node-LICENSE.txt
+.aihub/

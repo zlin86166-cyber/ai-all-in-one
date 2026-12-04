@@ -1296,3 +1296,10 @@ svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width:
   .network-control-pane { border-left: 0; border-top: 1px solid #152236; overflow: visible; }
   .toast-region { top: 58px; bottom: auto; right: 12px; left: 12px; }
 }
+
+/* Local-only status remains visible without covering the composer. */
+.local-demo-banner { display:flex; flex:0 0 auto; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:4px 10px; padding:7px 14px; background:#f0f5f3; color:#263d35; border-bottom:1px solid #cfddd6; font-size:12px; line-height:1.35; }
+.local-demo-banner strong { color:#14523d; }
+
+.execution-status, .execution-actions { display:flex; align-items:center; gap:4px 8px; flex-wrap:wrap; min-width:0; }
+.execution-actions select { max-width:min(56vw, 22rem); color:#263d35; background:#fff; border:1px solid #a9bfb3; border-radius:6px; padding:5px; }

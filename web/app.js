@@ -12,6 +12,10 @@
     messages: [],
     activeTasks: [],
     pollTimer: null,
+    pollInFlight: false,
+    conversationLoadToken: 0,
+    sending: false,
+    ollamaModel: "",
 
     models: [],
     vendorGroups: [],
@@ -49,7 +53,7 @@
     // Node Network & Auto-Popup state
     network: {
       popupOpen: false,
-      autoPopup: true,
+      autoPopup: false,
       stats: { read: 0, add: 0, delete: 0, beams: 0 },
       feed: [],
       demoTimer: null,
@@ -318,7 +322,7 @@
 
     const subtitle = $("model-catalog-subtitle");
     if (subtitle && state.modelTracker) {
-      subtitle.textContent = `僅保留最近 ${state.modelTracker.window_days || 30} 天內釋出的 ${state.models.length} 款新模型（共 ${groups.length} 個廠家），上次同步：${formatTime(state.modelTracker.last_checked_at) || "剛剛"}。`;
+      subtitle.textContent = `展示 ${state.models.length} 個目錄項目（含本機示範）。這裡的模型未連線；Ollama 請從對話頁另行連線。`;
     }
 
     const catalog = $("model-grid");
@@ -436,7 +440,7 @@
     const cardsEl = $("skill-cards");
     if (cardsEl) {
       if (!state.skills.length) {
-        cardsEl.innerHTML = `<div class="empty-list">尚無 Skill，請在上方描述目標讓 AI 自動建立。</div>`;
+        cardsEl.innerHTML = `<div class="empty-list">尚無 Skill，請在上方輸入目標，再用本機範本建立。</div>`;
       } else {
         cardsEl.innerHTML = state.skills
           .map((skill) => {
@@ -540,7 +544,7 @@
     const doneCount = steps.filter((s) => s.status === "done").length;
     const summaryText = isLive
       ? `執行中（${doneCount}/${steps.length} 步）· ${steps.find((s) => s.status === "running")?.title || "處理中"}`
-      : `已完成 ${steps.length} 個思考與讀取步驟（${formatDuration(thinking.total_duration_ms)}）`;
+      : `示範紀錄：${steps.length} 個流程步驟（${formatDuration(thinking.total_duration_ms)}）`;
 
     return `
       <details class="thinking-panel"${isLive ? " open" : ""}>
@@ -584,7 +588,8 @@
     if (!emptyEl || !listEl) return;
 
     const runningTasks = state.activeTasks.filter((t) => ["queued", "running", "cancelling"].includes(t.status));
-    const hasContent = state.messages.length > 0 || runningTasks.length > 0;
+    const stoppedTasks = state.activeTasks.filter((t) => ["failed", "cancelled"].includes(t.status));
+    const hasContent = state.messages.length > 0 || runningTasks.length > 0 || stoppedTasks.length > 0;
 
     emptyEl.classList.toggle("hidden", hasContent);
     listEl.classList.toggle("hidden", !hasContent);
@@ -622,7 +627,7 @@
         `;
       }
 
-      const labels = Array.isArray(msg.metadata?.model_labels) ? msg.metadata.model_labels.join(" + ") : msg.provider_id || "AI";
+      const labels = msg.metadata?.execution_mode === "local_demo" ? "本機示範" : (Array.isArray(msg.metadata?.model_labels) ? msg.metadata.model_labels.join(" + ") : msg.provider_id || "AI");
       const thinkingHtml = msg.metadata?.thinking ? renderThinkingPanel(msg.metadata.thinking, false) : "";
       const createdSkill = msg.metadata?.created_skill;
       const isMounted = createdSkill ? state.mountedSkillSlugs.has(createdSkill.slug) : false;
@@ -667,17 +672,23 @@
           <div class="message-body">
             <div class="message-meta">
               <strong>${escapeHtml(modelTitle)}</strong>
-              <span>· 執行中</span>
+              <span>· ${task.metadata?.execution_mode === "ollama_local" ? "本機推論中" : "示範中"}</span>
             </div>
             <div class="message-content">
               ${renderThinkingPanel({ steps: task.steps }, true)}
-              <div class="message-reply-body"><p>正在逐步執行並同步更新即時節點網路…</p></div>
+              <div class="message-reply-body"><p>${task.metadata?.execution_mode === "ollama_local" ? "等待你電腦上的 Ollama 回傳文字…" : "正在示範處理流程，未呼叫外部模型。"}</p></div>
+              <button type="button" class="soft-button" data-cancel-task="${escapeHtml(task.id)}">停止任務</button>
             </div>
           </div>
         </div>
       `);
     }
 
+    for (const task of stoppedTasks) {
+      htmlParts.push(`<div class="message assistant" data-stopped-task="${escapeHtml(task.id)}"><div class="message-body">
+        <div class="message-content"><strong>${task.status === "cancelled" ? "任務已停止" : "任務未完成"}</strong>
+        <p>${escapeHtml(task.error || task.prompt.slice(0, 80))}</p></div></div></div>`);
+    }
     listEl.innerHTML = htmlParts.join("");
     const scroller = $("chat-scroll");
     if (scroller) {
@@ -762,7 +773,9 @@
 
   async function loadConversation(conversationId) {
     if (!conversationId) return;
+    const token = ++state.conversationLoadToken;
     const data = await api(`/api/conversations/${encodeURIComponent(conversationId)}`);
+    if (token !== state.conversationLoadToken) return;
     state.currentConversationId = data.conversation.id;
     state.messages = data.messages || [];
     state.activeTasks = data.tasks || [];
@@ -794,9 +807,14 @@
         stopConversationPoll();
         return;
       }
+      if (state.pollInFlight) return;
+      const id = state.currentConversationId;
+      const token = state.conversationLoadToken;
+      state.pollInFlight = true;
       try {
         const beforeRunning = state.activeTasks.some((t) => ["queued", "running", "cancelling"].includes(t.status));
-        const data = await api(`/api/conversations/${encodeURIComponent(state.currentConversationId)}`);
+        const data = await api(`/api/conversations/${encodeURIComponent(id)}`);
+        if (state.currentConversationId !== id || token !== state.conversationLoadToken) return;
         state.messages = data.messages || [];
         state.activeTasks = data.tasks || [];
         if (data.usage) state.usage = data.usage;
@@ -813,16 +831,18 @@
           updateChatNetworkLiveStatus(true, stage);
         } else {
           stopConversationPoll();
-          updateChatNetworkLiveStatus(false, "已完成");
+          updateChatNetworkLiveStatus(false, "已就緒");
           if (beforeRunning) {
             refreshConversationsList().catch(() => {});
             refreshProjectGraph().catch(() => {});
           }
         }
-      } catch {
-        stopConversationPoll();
+      } catch (error) {
+        if (state.currentConversationId === id && token === state.conversationLoadToken && error.status === 404) stopConversationPoll();
+      } finally {
+        state.pollInFlight = false;
       }
-    }, 360);
+    }, 520);
   }
 
   function stopConversationPoll() {
@@ -854,63 +874,56 @@
   async function sendPrompt(overrideText) {
     const input = $("prompt-input");
     const prompt = String(overrideText ?? input?.value ?? "").trim();
-    if (!prompt) return;
+    if (!prompt || state.sending) return;
+    const draft = input?.value;
+    const sendBtn = $("send-message");
+    state.sending = true;
+    if (sendBtn) sendBtn.disabled = true;
+    try {
+      if (!state.currentConversationId) await createNewConversation();
+      const conversationId = state.currentConversationId;
+      const ollamaModel = state.ollamaModel;
 
-    if (!state.currentConversationId) {
-      await createNewConversation();
-    }
+      const activeModels = getActiveModels();
+      const providerIds = activeModels.map((m) => m.id);
+      if (!providerIds.length && !ollamaModel) {
+        showToast("目前尚未選擇模型。", true);
+        return;
+      }
 
-    const activeModels = getActiveModels();
-    const providerIds = activeModels.map((m) => m.id);
-    if (!providerIds.length) {
-      showToast("目前尚未選擇模型。", true);
-      return;
-    }
-
-    const externalFiles = [];
-    for (const item of state.localFiles.values()) {
-      if (item.selected) {
+      const externalFiles = [];
+      for (const item of state.localFiles.values()) {
+        if (item.selected) {
+          externalFiles.push({
+            id: item.id,
+            name: item.name,
+            source: "local",
+            mimeType: item.mimeType || "text/plain",
+            size: item.size,
+            content: item.content || "",
+            relativePath: item.relativePath || item.name,
+          });
+        }
+      }
+      for (const item of state.drive.attached.values()) {
         externalFiles.push({
           id: item.id,
           name: item.name,
-          source: "local",
+          source: "google_drive",
           mimeType: item.mimeType || "text/plain",
           size: item.size,
           content: item.content || "",
-          relativePath: item.relativePath || item.name,
+          webViewLink: item.webViewLink || "",
         });
       }
-    }
-    for (const item of state.drive.attached.values()) {
-      externalFiles.push({
-        id: item.id,
-        name: item.name,
-        source: "google_drive",
-        mimeType: item.mimeType || "text/plain",
-        size: item.size,
-        content: item.content || "",
-        webViewLink: item.webViewLink || "",
-      });
-    }
 
-    if (input && overrideText === undefined) {
-      input.value = "";
-      autoResizeTextarea(input);
-    }
-
-    // Automatically open the dark-mode circular node network HUD when chatting!
-    if (state.network.autoPopup && state.view === "chat") {
-      openChatNetworkPopup("分析中");
-    }
-
-    const sendBtn = $("send-message");
-    if (sendBtn) sendBtn.disabled = true;
-    try {
       const res = await api("/api/run", {
         method: "POST",
         body: JSON.stringify({
           prompt,
-          conversation_id: state.currentConversationId,
+          execution_mode: ollamaModel ? "ollama_local" : "local_demo",
+          ollama_model: ollamaModel || undefined,
+          conversation_id: conversationId,
           project_id: state.currentProjectId,
           provider_ids: providerIds,
           selected_files: [...state.selectedWorkspaceFiles],
@@ -919,8 +932,18 @@
           collaboration: providerIds.length > 1,
         }),
       });
+      if (input && overrideText === undefined && input.value === draft) {
+        input.value = "";
+        autoResizeTextarea(input);
+      }
       if (res.usage) state.usage = res.usage;
-      if (res.message) state.messages.push(res.message);
+      if (state.currentConversationId !== conversationId) {
+        renderUsage();
+        refreshConversationsList().catch(() => {});
+        return;
+      }
+      if (state.network.autoPopup && state.view === "chat") openChatNetworkPopup(ollamaModel ? "本機推論中" : "示範中");
+      if (res.message && !state.messages.some(message => message.id === res.message.id)) state.messages.push(res.message);
       if (Array.isArray(res.tasks)) {
         state.activeTasks = [...res.tasks, ...state.activeTasks];
       }
@@ -932,6 +955,7 @@
     } catch (err) {
       showToast(err.message || "送出訊息失敗。", true);
     } finally {
+      state.sending = false;
       if (sendBtn) sendBtn.disabled = false;
     }
   }
@@ -1506,6 +1530,7 @@
       if (delBtn) {
         e.stopPropagation();
         const id = delBtn.dataset.deleteConv;
+        if (!window.confirm("確定刪除這段對話及其任務紀錄？此操作無法復原。")) return;
         api(`/api/conversations/${encodeURIComponent(id)}`, { method: "DELETE" })
           .then(async () => {
             state.conversations = state.conversations.filter((c) => c.id !== id);
@@ -1541,7 +1566,21 @@
     });
 
     // Messages inline created-skill actions
-    $("messages")?.addEventListener("click", (e) => {
+    $("messages")?.addEventListener("click", async (e) => {
+      const cancel = e.target.closest("[data-cancel-task]");
+      if (cancel) {
+        const conversationId = state.currentConversationId;
+        cancel.disabled = true;
+        try {
+          await api(`/api/tasks/${encodeURIComponent(cancel.dataset.cancelTask)}/cancel`, { method: "POST" });
+          if (state.currentConversationId === conversationId) await loadConversation(conversationId);
+        } catch (error) {
+          showToast(error.message || "無法停止任務。", true);
+        } finally {
+          cancel.disabled = false;
+        }
+        return;
+      }
       const editBtn = e.target.closest("[data-edit-created-skill]");
       if (editBtn) {
         const slug = editBtn.dataset.editCreatedSkill;
@@ -1557,6 +1596,36 @@
         toggleSkillMounted(slug);
         renderMessages();
         showToast(state.mountedSkillSlugs.has(slug) ? "已掛載 Skill 到目前對話。" : "已取消掛載 Skill。");
+      }
+    });
+
+    $("execution-mode")?.addEventListener("change", (event) => {
+      state.ollamaModel = event.target.value;
+      $("execution-mode-label").textContent = state.ollamaModel ? "Ollama 本機推論" : "本機示範";
+      $("execution-mode-note").textContent = state.ollamaModel
+        ? "只送出此對話的文字到本機 Ollama，不傳附件。"
+        : "不呼叫外部 AI，點數不代表真實 API 用量。";
+    });
+    $("connect-ollama")?.addEventListener("click", async (event) => {
+      const button = event.currentTarget;
+      const picker = $("execution-mode");
+      button.disabled = true;
+      try {
+        const data = await api("/api/ollama/models");
+        picker.replaceChildren(new Option("本機示範", ""));
+        for (const name of data.models ?? []) picker.add(new Option(name, name));
+        picker.value = data.models?.includes(state.ollamaModel) ? state.ollamaModel : "";
+        picker.dispatchEvent(new Event("change"));
+        picker.classList.toggle("hidden", !data.models?.length);
+        button.textContent = "重新整理 Ollama";
+        showToast(data.models?.length ? "已連線，請選擇本機模型。" : "Ollama 已連線，但還沒有安裝模型。");
+      } catch (error) {
+        picker.value = "";
+        picker.dispatchEvent(new Event("change"));
+        picker.classList.add("hidden");
+        showToast(error.message || "無法連線本機 Ollama。", true);
+      } finally {
+        button.disabled = false;
       }
     });
 
@@ -1693,7 +1762,7 @@
         if (editor) delete editor.dataset.loadedSlug;
         renderSkillStudio();
         refreshProjectGraph().catch(() => {});
-        showToast(`AI 已建立 Skill：${data.skill?.name || ""}`);
+        showToast(`已用本機範本建立 Skill：${data.skill?.name || ""}`);
       } catch (err) {
         showToast(err.message || "建立 Skill 失敗。", true);
       } finally {
@@ -2028,8 +2097,7 @@
 
       if (state.models.length) {
         const preferred =
-          state.models.find((m) => m.id === "google/gemini-4-neon") ||
-          state.models.find((m) => m.id === "openai/gpt-6.2-astra-pro") ||
+          state.models.find((m) => m.id === "local/workspace-demo") ||
           state.models[0];
         state.selectedModelIds = [preferred.id];
       }

@@ -64,7 +64,7 @@
       <div class="sidebar-footer">
         <button type="button" class="sidebar-usage-card" id="sidebar-usage-trigger" data-view="models">
           <div class="sidebar-usage-head">
-            <span>剩餘用量</span>
+            <span>示範用量</span>
             <strong id="sidebar-usage-percent">—%</strong>
           </div>
           <div class="usage-meter"><i id="sidebar-usage-bar"></i></div>
@@ -85,8 +85,8 @@
         <div class="current-title" id="current-title">新對話</div>
 
         <div class="topbar-actions">
-          <button type="button" class="usage-chip-btn" id="topbar-usage-btn" title="查看剩餘用量與近 30 天模型">
-            <span class="usage-chip-label">剩餘</span>
+          <button type="button" class="usage-chip-btn" id="topbar-usage-btn" title="查看示範用量與近 30 天模型">
+            <span class="usage-chip-label">示範點數</span>
             <strong id="topbar-usage-percent">—%</strong>
             <span class="usage-chip-track"><i id="topbar-usage-bar"></i></span>
           </button>
@@ -101,13 +101,20 @@
       <section class="view-stack">
         <!-- VIEW 1: CLEAN CHAT -->
         <div class="view active" id="view-chat" data-view-panel="chat">
+          <div class="local-demo-banner">
+            <div class="execution-status" role="status"><strong id="execution-mode-label">本機示範</strong><span id="execution-mode-note">不呼叫外部 AI，點數不代表真實 API 用量。</span></div>
+            <div class="execution-actions">
+              <button type="button" class="soft-button" id="connect-ollama">連線 Ollama</button>
+              <select id="execution-mode" class="hidden" aria-label="回覆模式"><option value="">本機示範</option></select>
+            </div>
+          </div>
           <div class="chat-scroll" id="chat-scroll">
             <div class="empty-state" id="empty-state">
               <h1>今天想處理什麼？</h1>
-              <p>使用近 30 天最新模型對話，讀取電腦或 Google 雲端硬碟檔案，或直接讓 AI 為你建立專屬 Skill。</p>
+              <p>試用對話流程、預覽本機檔案，或從本機範本建立 Skill。對話與任務會留在這個資料夾。</p>
               <div class="starter-grid">
                 <button type="button" class="starter" data-prompt="幫我做一個專門檢查程式碼安全與邊界條件的 skill">
-                  <strong>讓 AI 自建一個 Skill</strong>
+                  <strong>用本機範本建立 Skill</strong>
                   <small>自動生成並保存 SKILL.md 規範</small>
                 </button>
                 <button type="button" class="starter" data-action="open-local">
@@ -138,7 +145,7 @@
                 <span class="chat-net-stage-tag tabular" id="chat-net-popup-stage">已就緒</span>
               </div>
               <div class="chat-net-popup-actions">
-                <button type="button" class="chat-net-mini-btn" id="chat-net-auto-toggle" aria-pressed="true" title="對話時自動跳出">自動跳出</button>
+                <button type="button" class="chat-net-mini-btn" id="chat-net-auto-toggle" aria-pressed="false" title="對話時自動跳出">自動跳出</button>
                 <button type="button" class="chat-net-mini-btn" id="chat-net-test-btn" title="發射測試光束">脈衝</button>
                 <button type="button" class="chat-net-icon-btn" id="chat-net-expand-btn" aria-label="展開全螢幕節點圖" title="展開全螢幕節點圖">
                   <svg viewBox="0 0 24 24"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
@@ -155,7 +162,7 @@
                 <span class="net-cnt add">增 <strong id="chat-net-cnt-add">0</strong></span>
                 <span class="net-cnt del">刪 <strong id="chat-net-cnt-delete">0</strong></span>
               </div>
-              <span class="chat-net-popup-last" id="chat-net-popup-last">對話時自動顯示白／綠／紅光束</span>
+              <span class="chat-net-popup-last" id="chat-net-popup-last">讀取、建立或刪除檔案時會顯示活動。</span>
             </div>
           </aside>
 
@@ -195,13 +202,13 @@
           <div class="page-header">
             <div>
               <h1>Skill 技能工坊</h1>
-              <p>描述你想要的能力，讓 AI 直接在專案中生成並保存標準 SKILL.md，並隨時掛載至對話。</p>
+              <p>描述你想要的能力，從本機範本建立並保存標準 SKILL.md。</p>
             </div>
           </div>
 
           <form class="skill-generator-card" id="skill-generate-form">
             <div class="skill-gen-row">
-              <input id="skill-goal-input" type="text" placeholder="描述你想讓 AI 自建的 Skill（例：檢查 API 安全性與輸入驗證、自動寫單元測試）" required>
+              <input id="skill-goal-input" type="text" placeholder="描述你想建立的 Skill（例：檢查 API 安全性與輸入驗證、自動寫單元測試）" required>
               <select id="skill-category-select" aria-label="技能分類">
                 <option value="AUTO">自動分類</option>
                 <option value="engineering">開發工程</option>
@@ -211,7 +218,7 @@
                 <option value="research">研究分析</option>
                 <option value="workflow">工作流自動化</option>
               </select>
-              <button type="submit" class="primary-button" id="skill-generate-btn">AI 自動建立 Skill</button>
+              <button type="submit" class="primary-button" id="skill-generate-btn">用本機範本建立 Skill</button>
             </div>
           </form>
 
@@ -236,7 +243,7 @@
                   <button type="button" class="danger-ghost hidden" id="skill-delete-btn">刪除</button>
                 </div>
               </div>
-              <textarea class="skill-markdown-editor" id="skill-editor-content" spellcheck="false" placeholder="在左側選擇技能，或使用上方 AI 自動建立新的 SKILL.md…"></textarea>
+              <textarea class="skill-markdown-editor" id="skill-editor-content" spellcheck="false" placeholder="在左側選擇技能，或使用上方本機範本建立新的 SKILL.md…"></textarea>
             </div>
           </div>
         </div>
@@ -245,11 +252,11 @@
         <div class="view page-view" id="view-models" data-view-panel="models">
           <div class="page-header">
             <div>
-              <h1>近 30 天最新模型與用量</h1>
-              <p id="model-catalog-subtitle">僅保留最近一個月內釋出的各廠家新模型，並可隨時同步跟進。</p>
+              <h1>模型目錄與示範點數</h1>
+              <p id="model-catalog-subtitle">模型僅供流程示範和查閱，尚未連線推論。</p>
             </div>
             <div class="page-header-actions">
-              <button type="button" class="soft-button" id="reset-usage-btn">重設額度</button>
+              <button type="button" class="soft-button" id="reset-usage-btn">重設示範點數</button>
               <button type="button" class="primary-button" id="sync-new-models-btn">跟進最新模型</button>
             </div>
           </div>

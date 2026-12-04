@@ -1,5 +1,19 @@
 # AI Hub (ai-all-in-one)
 
+## v0.4.1 Windows 測試版（Node.js）
+
+把 Windows x64 ZIP 解到新資料夾，雙擊 `Start-AIHub.cmd`，啟動後開啟 `http://127.0.0.1:8765/`。ZIP 內含 Node.js，不需另外安裝。不會替換 v0.2.6 公開下載，也不會匯入舊版資料。
+
+- **本機示範**預設啟用。模型目錄和點數不是實際推論或 API 配額。
+- **Ollama 本機推論**：自己先安裝並啟動 Ollama、下載所需模型，然後在 AI Hub 按「連線 Ollama」並選模型。只把同一對話最近的相關文字送往本機 Ollama；不傳附件、沒有付費雲端備援，也不扣示範點數。未隨包附 Ollama 或模型。
+- **保存資料**：對話與任務在 `data/workspace-state.json`，Skill 在 `.aihub/skills/`。這些是本機文字檔，匯出或備份前請先關閉 AI Hub；不要同時從同一資料夾啟動兩個實例。
+
+驗證：執行 `npm ci --ignore-scripts`、`npm run build`、`node --import tsx --test "lib/*.test.ts"`、`node --test scripts/workspace.test.mjs` 及 `node scripts/smoke.mjs`。瀏覽器測試：設定 `AIHUB_CHROME` 為 Chromium 或 Chrome 執行檔，再執行 `node scripts/browser-qa.mjs`。
+
+## 舊版 v0.2.6 公開下載與文件
+
+以下內容說明舊版原生 Tkinter 桌面程式，不適用於 v0.4.x。
+
 [公開下載站](https://ai-hub-windows-download.ai-pro-myhome.chatgpt.site) · [直接下載 Windows ZIP](https://github.com/zlin86166-cyber/ai-all-in-one/releases/download/v0.2.6/AIHub-Windows.zip) · [v0.2.6 Release](https://github.com/zlin86166-cyber/ai-all-in-one/releases/tag/v0.2.6)
 
 AI Hub 是一套 **Windows 本機多模型 AI Operator Console**。正式產品只以原生 Windows 桌面版發佈：下載 `AIHub-Windows.zip`、解壓後直接執行 `AIHub.exe`，專案、對話、任務、模型 metadata、研究索引與設定都保存在本機。
@@ -19,7 +33,7 @@ Windows Build 會產生完整的本機套件：
 - `training/`：QLoRA 訓練腳本；實際訓練仍需要相容 NVIDIA CUDA / Python ML 環境。
 - 原生深色總覽頁：以清晰的大型 CPU／記憶體曲線、任務狀態圓環、任務耗時長條圖與用量卡片呈現執行狀況；Codex 額度透過 CLI app-server 查詢 5 小時／週剩餘比例，Gemini 則可從總覽直接開啟 CLI 使用 `/stats model` 查詢。
 
-GitHub Actions 的 **Windows Build** 會上傳 `AIHub-Windows.zip` artifact；建立 `v*` tag 時，同一個 ZIP 會附加到 GitHub Release，作為可直接下載的 Windows 發行包。
+舊版 `AIHub-Windows.zip` 仍可從下方文件提到的 GitHub Release 下載；新版測試包不會替換它。
 
 下載網站的可維護原始碼位於 `download-site/`；公開部署由 OpenAI Sites 執行，下載檔則固定來自 GitHub Release，訪客不需要 GitHub 登入即可下載。
 

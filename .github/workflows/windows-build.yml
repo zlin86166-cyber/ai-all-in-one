@@ -3,62 +3,35 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    tags: ['v*']
+  pull_request:
 permissions:
-  contents: write
+  contents: read
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: '3.13'
-      - run: python -m pip install --upgrade pyinstaller
-      - shell: powershell
-        run: ./build-desktop.ps1
-      - name: Package native Windows release
-        shell: powershell
+          node-version: '24.23.0'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run build
+      - run: npm ci --omit=dev --ignore-scripts
+      - name: Stage Windows x64 package
+        shell: pwsh
         run: |
-          $packageRoot = Join-Path $PWD 'release\AIHub-Windows'
-          New-Item -ItemType Directory -Path $packageRoot -Force | Out-Null
-          $files = @(
-            'AIHub.exe',
-            'AIHubModelSync.exe',
-            'AIHubPlayPublish.exe',
-            'AIHubSitesAssist.exe',
-            'setup.ps1',
-            'Install-AIHub.cmd',
-            'start.ps1',
-            'start.cmd',
-            'watchdog.ps1',
-            'install-watchdog.ps1',
-            'remove-watchdog.ps1',
-            'sync-models.ps1',
-            'README.md'
-          )
-          foreach ($file in $files) {
-            if (-not (Test-Path -LiteralPath $file)) { throw "Release input missing: $file" }
-            Copy-Item -LiteralPath $file -Destination $packageRoot -Force
-          }
-          Copy-Item -LiteralPath 'training' -Destination $packageRoot -Recurse -Force
-          $hashes = Get-ChildItem -LiteralPath $packageRoot -Filter '*.exe' | ForEach-Object {
-            $hash = Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256
-            "$($hash.Hash)  $($_.Name)"
-          }
-          $hashes | Set-Content -LiteralPath (Join-Path $packageRoot 'SHA256SUMS.txt') -Encoding UTF8
-          Compress-Archive -Path (Join-Path $packageRoot '*') -DestinationPath 'AIHub-Windows.zip' -CompressionLevel Optimal -Force
+          $ErrorActionPreference = 'Stop'
+          Invoke-WebRequest -Uri 'https://raw.githubusercontent.com/nodejs/node/v24.23.0/LICENSE' -OutFile 'Node-LICENSE.txt'
+          node scripts/stage-windows.mjs AIHub-Windows (Get-Command node.exe | Select-Object -ExpandProperty Source -First 1) Node-LICENSE.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Verify Windows launcher
+        run: node scripts/smoke.mjs AIHub-Windows --windows-launcher
+      - name: Archive
+        shell: pwsh
+        run: Compress-Archive -Path AIHub-Windows -DestinationPath AIHub-Windows-x64.zip -CompressionLevel Optimal
       - uses: actions/upload-artifact@v4
         with:
-          name: AIHub-Windows-${{ github.sha }}
-          path: |
-            AIHub-Windows.zip
-            AIHub.exe
+          name: AIHub-Windows-x64-${{ github.sha }}
+          path: AIHub-Windows-x64.zip
           if-no-files-found: error
-      - name: Attach package to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: AIHub-Windows.zip
-          generate_release_notes: true
-          fail_on_unmatched_files: true
